@@ -1,6 +1,7 @@
 import 'dart:collection';
 import 'dart:io';
 
+import 'package:dio/dio.dart';
 import 'package:flutter/widgets.dart';
 import 'package:mime/mime.dart';
 import 'package:path/path.dart' as p;
@@ -19,6 +20,10 @@ const String kSyncUniqueWorkName = 'teleback_periodic_sync_work';
 void callbackDispatcher() {
   Workmanager().executeTask((task, inputData) async {
     WidgetsFlutterBinding.ensureInitialized();
+    final prefs = await AppPrefs.load();
+    if (prefs.backupMode == BackupMode.manual) {
+      return true;
+    }
     final summary = await SyncEngine.runSync(isBackground: true);
     return summary.networkError == null;
   });
@@ -31,6 +36,7 @@ class SyncSummary {
     this.skippedReason,
     this.lastError,
     this.networkError,
+    this.cancelledByUser = false,
   });
 
   final int uploadedCount;
@@ -38,6 +44,7 @@ class SyncSummary {
   final String? skippedReason;
   final String? lastError;
   final String? networkError;
+  final bool cancelledByUser;
 }
 
 class SyncEngine {
@@ -45,6 +52,19 @@ class SyncEngine {
   static const int _pageSize = 100;
   static const int _cloudVideoLimitBytes = 48 * 1024 * 1024;
   static const int _splitTargetBytes = 45 * 1024 * 1024;
+
+  static bool _isRunning = false;
+  static bool _stopRequested = false;
+  static CancelToken? _activeCancelToken;
+
+  static bool get isRunning => _isRunning;
+
+  static void requestStop() {
+    _stopRequested = true;
+    if (_activeCancelToken != null && !_activeCancelToken!.isCancelled) {
+      _activeCancelToken!.cancel('Stopped by user');
+    }
+  }
 
   static FilterOptionGroup buildFilterOption({UploadOrder? uploadOrder}) {
     return FilterOptionGroup(
@@ -71,16 +91,33 @@ class SyncEngine {
     );
   }
 
-  static Future<void> initializeWorkmanager({required bool wifiOnly}) async {
+  static Future<void> initializeWorkmanager({
+    required BackupMode mode,
+    required AutoSyncInterval interval,
+    required bool wifiOnly,
+  }) async {
     await Workmanager().initialize(callbackDispatcher);
-    await schedulePeriodicSync(wifiOnly: wifiOnly);
+    await applyBackupSchedule(
+      mode: mode,
+      interval: interval,
+      wifiOnly: wifiOnly,
+    );
   }
 
-  static Future<void> schedulePeriodicSync({required bool wifiOnly}) async {
+  static Future<void> applyBackupSchedule({
+    required BackupMode mode,
+    required AutoSyncInterval interval,
+    required bool wifiOnly,
+  }) async {
+    if (mode == BackupMode.manual) {
+      await Workmanager().cancelByUniqueName(kSyncUniqueWorkName);
+      return;
+    }
+
     await Workmanager().registerPeriodicTask(
       kSyncUniqueWorkName,
       kSyncTaskName,
-      frequency: const Duration(minutes: 15),
+      frequency: interval.duration,
       existingWorkPolicy: ExistingPeriodicWorkPolicy.update,
       constraints: Constraints(
         networkType: wifiOnly ? NetworkType.unmetered : NetworkType.connected,
@@ -91,161 +128,213 @@ class SyncEngine {
   static Future<SyncSummary> runSync({
     bool isBackground = false,
     void Function(String status)? onProgress,
+    VoidCallback? onBatchUploaded,
   }) async {
-    final prefs = await AppPrefs.load();
-    final botToken = prefs.botToken;
-    if (botToken == null || botToken.isEmpty || !prefs.isAccountLinked) {
+    if (_isRunning) {
       return const SyncSummary(
         uploadedCount: 0,
         failedCount: 0,
-        skippedReason: 'Set up your Bot Token and link Telegram first.',
+        skippedReason: 'A backup is already running.',
       );
     }
 
-    if (isBackground) {
-      await PhotoManager.setIgnorePermissionCheck(true);
-    } else {
-      final permission = await PhotoManager.requestPermissionExtend();
-      if (!permission.hasAccess) {
+    _isRunning = true;
+    _stopRequested = false;
+    final cancelToken = CancelToken();
+    _activeCancelToken = cancelToken;
+
+    try {
+      final prefs = await AppPrefs.load();
+      final botToken = prefs.botToken;
+      if (botToken == null || botToken.isEmpty || !prefs.isAccountLinked) {
         return const SyncSummary(
           uploadedCount: 0,
           failedCount: 0,
-          skippedReason: 'Gallery access permission is required.',
+          skippedReason: 'Set up your Bot Token and link Telegram first.',
         );
       }
-    }
 
-    final db = TelebackDb.instance;
-    final rules = await db.getActiveRules();
-    if (rules.isEmpty) {
-      return const SyncSummary(
-        uploadedCount: 0,
-        failedCount: 0,
-        skippedReason: 'No enabled channels have a gallery folder assigned.',
-      );
-    }
-
-    final uploadOrder = prefs.uploadOrder;
-    final filterOption = buildFilterOption(uploadOrder: uploadOrder);
-    final albums = await PhotoManager.getAssetPathList(
-      type: RequestType.common,
-      filterOption: filterOption,
-    );
-
-    final api = TelegramBotClient(
-      botToken: botToken,
-      baseUrl: prefs.tgApiBaseUrl,
-    );
-    int uploadedTotal = 0;
-    int failedTotal = 0;
-    String? lastError;
-    String? networkError;
-
-    for (int rIdx = 0; rIdx < rules.length; rIdx++) {
-      final rule = rules[rIdx];
-      final matchingAlbums = albums.where((album) {
-        if (album.id == rule.albumId) return true;
-        if (!album.isAll &&
-            rule.albumName != null &&
-            rule.albumName!.isNotEmpty &&
-            album.name == rule.albumName) {
-          return true;
+      if (isBackground) {
+        await PhotoManager.setIgnorePermissionCheck(true);
+      } else {
+        final permission = await PhotoManager.requestPermissionExtend();
+        if (!permission.hasAccess) {
+          return const SyncSummary(
+            uploadedCount: 0,
+            failedCount: 0,
+            skippedReason: 'Gallery access permission is required.',
+          );
         }
-        return false;
-      }).toList();
-      if (matchingAlbums.isEmpty) continue;
+      }
 
-      final label = rule.albumName ?? matchingAlbums.first.name;
-      onProgress?.call('Scanning "$label" for ${rule.title}...');
-      final uploadedIds = await db.getUploadedAssetIds(rule.channelId);
-      final pendingAssets = await _collectPendingAssets(
-        albums: matchingAlbums,
-        mediaType: rule.mediaType,
-        uploadedIds: uploadedIds,
-        uploadOrder: uploadOrder,
+      final db = TelebackDb.instance;
+      final rules = await db.getActiveRules();
+      if (rules.isEmpty) {
+        return const SyncSummary(
+          uploadedCount: 0,
+          failedCount: 0,
+          skippedReason: 'No enabled channels have a gallery folder assigned.',
+        );
+      }
+
+      final uploadOrder = prefs.uploadOrder;
+      final filterOption = buildFilterOption(uploadOrder: uploadOrder);
+      final albums = await PhotoManager.getAssetPathList(
+        type: RequestType.common,
+        filterOption: filterOption,
       );
 
-      if (pendingAssets.isEmpty) continue;
+      final api = TelegramBotClient(
+        botToken: botToken,
+        baseUrl: prefs.tgApiBaseUrl,
+      );
+      int uploadedTotal = 0;
+      int failedTotal = 0;
+      String? lastError;
+      String? networkError;
+      bool cancelledByUser = false;
 
-      for (int i = 0; i < pendingAssets.length; i += maxBatchSize) {
-        final end = (i + maxBatchSize < pendingAssets.length)
-            ? i + maxBatchSize
-            : pendingAssets.length;
-        final chunk = pendingAssets.sublist(i, end);
-
-        onProgress?.call(
-          'Uploading ${i + 1}–$end of ${pendingAssets.length} to ${rule.title}...',
-        );
-
-        final isCloudBotApi =
-            prefs.tgApiBaseUrl == AppPrefs.defaultTgApiBaseUrl;
-        final prepared = await _prepareBatch(
-          chunk,
-          splitVideosOverBytes: isCloudBotApi ? _cloudVideoLimitBytes : null,
-        );
-        failedTotal += prepared.missingCount;
-
-        try {
-          if (prepared.items.isNotEmpty) {
-            try {
-              final res = await api.uploadBatch(
-                channelId: rule.channelId,
-                items: prepared.items,
-              );
-              final succeededIds = _mapFilenamesToAssetIds(
-                prepared.items,
-                res.succeededFiles,
-              );
-              await db.markAssetsUploaded(rule.channelId, succeededIds);
-              uploadedTotal += succeededIds.length;
-              failedTotal += res.failedFiles.length;
-              lastError ??= res.lastError;
-            } on NetworkUploadException {
-              rethrow;
-            } catch (e) {
-              failedTotal += prepared.items.length;
-              lastError ??= e.toString();
-            }
-          }
-
-          for (final largeVideo in prepared.largeVideos) {
-            final outcome = await _uploadSplitVideo(
-              api: api,
-              db: db,
-              channelId: rule.channelId,
-              video: largeVideo,
-              onProgress: onProgress,
-            );
-            if (outcome.succeeded) {
-              uploadedTotal++;
-            } else {
-              failedTotal++;
-              lastError ??= outcome.error;
-            }
-          }
-        } on NetworkUploadException catch (e) {
-          networkError = e.message;
+      for (int rIdx = 0; rIdx < rules.length; rIdx++) {
+        if (_stopRequested) {
+          cancelledByUser = true;
           break;
         }
 
-        if (end < pendingAssets.length) {
+        final rule = rules[rIdx];
+        final matchingAlbums = albums.where((album) {
+          if (album.id == rule.albumId) return true;
+          if (!album.isAll &&
+              rule.albumName != null &&
+              rule.albumName!.isNotEmpty &&
+              album.name == rule.albumName) {
+            return true;
+          }
+          return false;
+        }).toList();
+        if (matchingAlbums.isEmpty) continue;
+
+        final label = rule.albumName ?? matchingAlbums.first.name;
+        onProgress?.call('Scanning "$label" for ${rule.title}...');
+        final uploadedIds = await db.getUploadedAssetIds(rule.channelId);
+        final pendingAssets = await _collectPendingAssets(
+          albums: matchingAlbums,
+          mediaType: rule.mediaType,
+          uploadedIds: uploadedIds,
+          uploadOrder: uploadOrder,
+        );
+
+        if (pendingAssets.isEmpty) continue;
+
+        for (int i = 0; i < pendingAssets.length; i += maxBatchSize) {
+          if (_stopRequested) {
+            cancelledByUser = true;
+            break;
+          }
+
+          final end = (i + maxBatchSize < pendingAssets.length)
+              ? i + maxBatchSize
+              : pendingAssets.length;
+          final chunk = pendingAssets.sublist(i, end);
+
+          onProgress?.call(
+            'Uploading ${i + 1}–$end of ${pendingAssets.length} to ${rule.title}...',
+          );
+
+          final isCloudBotApi =
+              prefs.tgApiBaseUrl == AppPrefs.defaultTgApiBaseUrl;
+          final prepared = await _prepareBatch(
+            chunk,
+            splitVideosOverBytes: isCloudBotApi ? _cloudVideoLimitBytes : null,
+          );
+          failedTotal += prepared.missingCount;
+
+          try {
+            if (prepared.items.isNotEmpty) {
+              try {
+                final res = await api.uploadBatch(
+                  channelId: rule.channelId,
+                  items: prepared.items,
+                  cancelToken: cancelToken,
+                );
+                final succeededIds = _mapFilenamesToAssetIds(
+                  prepared.items,
+                  res.succeededFiles,
+                );
+                await db.markAssetsUploaded(rule.channelId, succeededIds);
+                uploadedTotal += succeededIds.length;
+                failedTotal += res.failedFiles.length;
+                lastError ??= res.lastError;
+                if (succeededIds.isNotEmpty) {
+                  onBatchUploaded?.call();
+                }
+              } on BackupCancelledException {
+                rethrow;
+              } on NetworkUploadException {
+                rethrow;
+              } catch (e) {
+                failedTotal += prepared.items.length;
+                lastError ??= e.toString();
+              }
+            }
+
+            for (final largeVideo in prepared.largeVideos) {
+              if (_stopRequested) {
+                cancelledByUser = true;
+                break;
+              }
+              final outcome = await _uploadSplitVideo(
+                api: api,
+                db: db,
+                channelId: rule.channelId,
+                video: largeVideo,
+                cancelToken: cancelToken,
+                onProgress: onProgress,
+              );
+              if (outcome.succeeded) {
+                uploadedTotal++;
+                onBatchUploaded?.call();
+              } else {
+                failedTotal++;
+                lastError ??= outcome.error;
+              }
+            }
+          } on BackupCancelledException {
+            cancelledByUser = true;
+            break;
+          } on NetworkUploadException catch (e) {
+            networkError = e.message;
+            break;
+          }
+
+          if (cancelledByUser || _stopRequested) {
+            cancelledByUser = true;
+            break;
+          }
+
+          if (end < pendingAssets.length) {
+            await Future<void>.delayed(const Duration(seconds: 3));
+          }
+        }
+
+        if (cancelledByUser || networkError != null) break;
+
+        if (rIdx < rules.length - 1) {
           await Future<void>.delayed(const Duration(seconds: 3));
         }
       }
 
-      if (networkError != null) break;
-
-      if (rIdx < rules.length - 1) {
-        await Future<void>.delayed(const Duration(seconds: 3));
-      }
+      return SyncSummary(
+        uploadedCount: uploadedTotal,
+        failedCount: failedTotal,
+        lastError: lastError,
+        networkError: networkError,
+        cancelledByUser: cancelledByUser,
+      );
+    } finally {
+      _isRunning = false;
+      _stopRequested = false;
+      _activeCancelToken = null;
     }
-
-    return SyncSummary(
-      uploadedCount: uploadedTotal,
-      failedCount: failedTotal,
-      lastError: lastError,
-      networkError: networkError,
-    );
   }
 
   static Future<List<AssetEntity>> _collectPendingAssets({
@@ -351,6 +440,7 @@ class SyncEngine {
     required TelebackDb db,
     required int channelId,
     required _LargeVideoTask video,
+    required CancelToken cancelToken,
     void Function(String status)? onProgress,
   }) async {
     List<String> partPaths = const [];
@@ -360,6 +450,9 @@ class SyncEngine {
         inputPath: video.filePath,
         maxPartBytes: _splitTargetBytes,
       );
+      if (cancelToken.isCancelled) {
+        throw const BackupCancelledException();
+      }
       if (partPaths.isEmpty) {
         return const _SplitUploadOutcome(
           succeeded: false,
@@ -391,6 +484,9 @@ class SyncEngine {
       int totalSucceeded = 0;
       String? firstError;
       for (int i = 0; i < partItems.length; i += maxBatchSize) {
+        if (cancelToken.isCancelled) {
+          throw const BackupCancelledException();
+        }
         final end = (i + maxBatchSize < partItems.length)
             ? i + maxBatchSize
             : partItems.length;
@@ -398,7 +494,11 @@ class SyncEngine {
         onProgress?.call(
           'Uploading ${video.baseName} parts ${i + 1}–$end/$totalParts...',
         );
-        final res = await api.uploadBatch(channelId: channelId, items: batch);
+        final res = await api.uploadBatch(
+          channelId: channelId,
+          items: batch,
+          cancelToken: cancelToken,
+        );
         totalSucceeded += res.succeededFiles.length;
         firstError ??= res.lastError;
         if (end < partItems.length) {
@@ -414,6 +514,8 @@ class SyncEngine {
         succeeded: false,
         error: firstError ?? 'Some split video parts failed to upload.',
       );
+    } on BackupCancelledException {
+      rethrow;
     } on NetworkUploadException {
       rethrow;
     } catch (e) {

@@ -11,6 +11,21 @@ void main() {
     expect(UploadOrder.fromKey('unknown'), UploadOrder.newestFirst);
   });
 
+  test('BackupMode and AutoSyncInterval round-trip cleanly', () {
+    for (final mode in BackupMode.values) {
+      expect(BackupMode.fromKey(mode.key), mode);
+    }
+    expect(BackupMode.fromKey('unknown'), BackupMode.auto);
+
+    for (final interval in AutoSyncInterval.values) {
+      expect(AutoSyncInterval.fromKey(interval.key), interval);
+      expect(interval.duration.inMinutes >= 15, true);
+    }
+    expect(AutoSyncInterval.daily.duration, const Duration(days: 1));
+    expect(AutoSyncInterval.weekly.duration, const Duration(days: 7));
+    expect(AutoSyncInterval.monthly.duration, const Duration(days: 30));
+  });
+
   test('MediaFilter round-trips through dbValue', () {
     for (final filter in MediaFilter.values) {
       expect(MediaFilter.fromDb(filter.dbValue), filter);

@@ -20,6 +20,43 @@ enum UploadOrder {
   }
 }
 
+enum BackupMode {
+  auto('auto', 'Auto Sync'),
+  manual('manual', 'Manual Backup');
+
+  const BackupMode(this.key, this.label);
+
+  final String key;
+  final String label;
+
+  static BackupMode fromKey(String? value) {
+    return BackupMode.values.firstWhere(
+      (e) => e.key == value,
+      orElse: () => BackupMode.auto,
+    );
+  }
+}
+
+enum AutoSyncInterval {
+  every15Min('15m', '15 min', Duration(minutes: 15)),
+  daily('daily', 'Daily', Duration(days: 1)),
+  weekly('weekly', 'Weekly', Duration(days: 7)),
+  monthly('monthly', 'Monthly', Duration(days: 30));
+
+  const AutoSyncInterval(this.key, this.label, this.duration);
+
+  final String key;
+  final String label;
+  final Duration duration;
+
+  static AutoSyncInterval fromKey(String? value) {
+    return AutoSyncInterval.values.firstWhere(
+      (e) => e.key == value,
+      orElse: () => AutoSyncInterval.every15Min,
+    );
+  }
+}
+
 class AppPrefs {
   static const String _keyBotToken = 'bot_token';
   static const String _keyBotUsername = 'bot_username';
@@ -30,6 +67,8 @@ class AppPrefs {
   static const String _keyLastUpdateOffset = 'last_update_offset';
   static const String _keyWifiOnly = 'wifi_only';
   static const String _keyUploadOrder = 'upload_order';
+  static const String _keyBackupMode = 'backup_mode';
+  static const String _keyAutoSyncInterval = 'auto_sync_interval';
   static const String _keyTgApiBaseUrl = 'tg_api_base_url';
 
   static const String defaultTgApiBaseUrl = 'https://api.telegram.org';
@@ -54,6 +93,10 @@ class AppPrefs {
   bool get wifiOnly => _prefs.getBool(_keyWifiOnly) ?? true;
   UploadOrder get uploadOrder =>
       UploadOrder.fromKey(_prefs.getString(_keyUploadOrder));
+  BackupMode get backupMode =>
+      BackupMode.fromKey(_prefs.getString(_keyBackupMode));
+  AutoSyncInterval get autoSyncInterval =>
+      AutoSyncInterval.fromKey(_prefs.getString(_keyAutoSyncInterval));
 
   bool get hasBot =>
       botToken != null &&
@@ -131,6 +174,14 @@ class AppPrefs {
 
   Future<void> setUploadOrder(UploadOrder order) async {
     await _prefs.setString(_keyUploadOrder, order.key);
+  }
+
+  Future<void> setBackupMode(BackupMode mode) async {
+    await _prefs.setString(_keyBackupMode, mode.key);
+  }
+
+  Future<void> setAutoSyncInterval(AutoSyncInterval interval) async {
+    await _prefs.setString(_keyAutoSyncInterval, interval.key);
   }
 
   Future<void> setTgApiBaseUrl(String url) async {

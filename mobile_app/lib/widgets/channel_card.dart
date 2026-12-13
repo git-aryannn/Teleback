@@ -7,6 +7,8 @@ class ChannelCard extends StatelessWidget {
     super.key,
     required this.rule,
     required this.uploadedCount,
+    required this.isBackingUp,
+    required this.onBlockedDuringBackup,
     required this.onToggleEnabled,
     required this.onPickFolder,
     required this.onMediaFilterChanged,
@@ -14,6 +16,8 @@ class ChannelCard extends StatelessWidget {
 
   final SyncRule rule;
   final int uploadedCount;
+  final bool isBackingUp;
+  final VoidCallback onBlockedDuringBackup;
   final ValueChanged<bool> onToggleEnabled;
   final VoidCallback onPickFolder;
   final ValueChanged<MediaFilter> onMediaFilterChanged;
@@ -60,15 +64,26 @@ class ChannelCard extends StatelessWidget {
                     ],
                   ),
                 ),
-                Switch(value: rule.enabled, onChanged: onToggleEnabled),
+                Switch(
+                  value: rule.enabled,
+                  onChanged: (value) {
+                    if (isBackingUp) {
+                      onBlockedDuringBackup();
+                      return;
+                    }
+                    onToggleEnabled(value);
+                  },
+                ),
               ],
             ),
             const SizedBox(height: 12),
             SizedBox(
               width: double.infinity,
               child: OutlinedButton.icon(
-                onPressed: onPickFolder,
-                icon: const Icon(Icons.folder_open_outlined),
+                onPressed: isBackingUp ? onBlockedDuringBackup : onPickFolder,
+                icon: Icon(
+                  isBackingUp ? Icons.lock_outline : Icons.folder_open_outlined,
+                ),
                 label: Text(folderLabel, overflow: TextOverflow.ellipsis),
                 style: OutlinedButton.styleFrom(
                   alignment: Alignment.centerLeft,
@@ -97,6 +112,10 @@ class ChannelCard extends StatelessWidget {
                     .toList(),
                 selected: {rule.mediaType},
                 onSelectionChanged: (selection) {
+                  if (isBackingUp) {
+                    onBlockedDuringBackup();
+                    return;
+                  }
                   if (selection.isNotEmpty) {
                     onMediaFilterChanged(selection.first);
                   }

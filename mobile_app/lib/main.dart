@@ -16,7 +16,11 @@ import 'widgets/splash_intro.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final prefs = await AppPrefs.load();
-  await SyncEngine.initializeWorkmanager(wifiOnly: prefs.wifiOnly);
+  await SyncEngine.initializeWorkmanager(
+    mode: prefs.backupMode,
+    interval: prefs.autoSyncInterval,
+    wifiOnly: prefs.wifiOnly,
+  );
   runApp(const TelebackApp());
 }
 
@@ -56,6 +60,8 @@ class _TelebackHomePageState extends State<TelebackHomePage>
   String? _linkedUserLabel;
   bool _wifiOnly = true;
   UploadOrder _uploadOrder = UploadOrder.newestFirst;
+  BackupMode _backupMode = BackupMode.auto;
+  AutoSyncInterval _autoSyncInterval = AutoSyncInterval.every15Min;
   bool _savingBot = false;
   bool _pollingUpdates = false;
   bool _syncing = false;
@@ -101,6 +107,8 @@ class _TelebackHomePageState extends State<TelebackHomePage>
       _linkedUserLabel = prefs.tgDisplayName;
       _wifiOnly = prefs.wifiOnly;
       _uploadOrder = prefs.uploadOrder;
+      _backupMode = prefs.backupMode;
+      _autoSyncInterval = prefs.autoSyncInterval;
     });
     await _requestAllPermissions();
     await _loadLocalState();
@@ -181,6 +189,18 @@ class _TelebackHomePageState extends State<TelebackHomePage>
           batteryUnrestricted: _permissions.batteryUnrestricted,
         );
       });
+    }
+  }
+
+  Future<void> _requestAutoBackupPermissions() async {
+    await _checkPermissionsStatus();
+    if (!_permissions.allGranted) {
+      await _requestAllPermissions();
+      if (!_permissions.batteryUnrestricted) {
+        _showSnack(
+          'Allow Unrestricted Background Sync so Auto Sync runs reliably.',
+        );
+      }
     }
   }
 
@@ -349,15 +369,29 @@ class _TelebackHomePageState extends State<TelebackHomePage>
     );
     if (!opened) {
       _showSnack(
-          'Telegram app is not installed. Please install Telegram first.');
+        'Telegram app is not installed. Please install Telegram first.',
+      );
     }
   }
 
-  Future<void> _runForegroundSync() async {
+  void _showBackupLockNotice() {
+    _showSnack('Stop backup first, then you can change.');
+  }
+
+  void _stopForegroundBackup() {
+    if (!_syncing) return;
+    SyncEngine.requestStop();
+    setState(() => _syncStatus = 'Stopping backup...');
+  }
+
+  Future<void> _startForegroundBackup() async {
     if (_syncing) return;
+    if (_backupMode == BackupMode.auto) {
+      await _requestAutoBackupPermissions();
+    }
     setState(() {
       _syncing = true;
-      _syncStatus = 'Preparing sync...';
+      _syncStatus = 'Preparing backup...';
     });
 
     try {
@@ -366,13 +400,20 @@ class _TelebackHomePageState extends State<TelebackHomePage>
         onProgress: (status) {
           if (mounted) setState(() => _syncStatus = status);
         },
+        onBatchUploaded: () {
+          if (mounted) _loadLocalState();
+        },
       );
       await _loadLocalState();
       if (summary.skippedReason != null) {
         _showSnack(summary.skippedReason!);
+      } else if (summary.cancelledByUser) {
+        _showSnack(
+          'Backup stopped (${summary.uploadedCount} uploaded). Tap Start Backup to resume.',
+        );
       } else if (summary.networkError != null) {
         _showSnack(
-          'Network error — sync stopped after ${summary.uploadedCount} uploaded. Check internet & retry. (${summary.networkError})',
+          'Network error — backup stopped after ${summary.uploadedCount} uploaded. Check internet & retry. (${summary.networkError})',
           duration: const Duration(seconds: 6),
         );
       } else {
@@ -380,11 +421,11 @@ class _TelebackHomePageState extends State<TelebackHomePage>
             ? ' (${summary.lastError})'
             : '';
         _showSnack(
-          'Sync complete: ${summary.uploadedCount} uploaded, ${summary.failedCount} failed$detail',
+          'Backup complete: ${summary.uploadedCount} uploaded, ${summary.failedCount} failed$detail',
         );
       }
     } catch (e) {
-      _showSnack('Sync error: $e');
+      _showSnack('Backup error: $e');
     } finally {
       if (mounted) {
         setState(() {
@@ -395,15 +436,62 @@ class _TelebackHomePageState extends State<TelebackHomePage>
     }
   }
 
+  Future<void> _setBackupMode(BackupMode mode) async {
+    if (_syncing) {
+      _showBackupLockNotice();
+      return;
+    }
+    final prefs = _prefs ?? await AppPrefs.load();
+    await prefs.setBackupMode(mode);
+    if (mode == BackupMode.auto) {
+      await _requestAutoBackupPermissions();
+    }
+    await SyncEngine.applyBackupSchedule(
+      mode: mode,
+      interval: _autoSyncInterval,
+      wifiOnly: _wifiOnly,
+    );
+    if (!mounted) return;
+    setState(() => _backupMode = mode);
+  }
+
+  Future<void> _setAutoSyncInterval(AutoSyncInterval interval) async {
+    if (_syncing) {
+      _showBackupLockNotice();
+      return;
+    }
+    final prefs = _prefs ?? await AppPrefs.load();
+    await prefs.setAutoSyncInterval(interval);
+    await SyncEngine.applyBackupSchedule(
+      mode: _backupMode,
+      interval: interval,
+      wifiOnly: _wifiOnly,
+    );
+    if (!mounted) return;
+    setState(() => _autoSyncInterval = interval);
+  }
+
   Future<void> _toggleWifiOnly(bool value) async {
+    if (_syncing) {
+      _showBackupLockNotice();
+      return;
+    }
     final prefs = _prefs ?? await AppPrefs.load();
     await prefs.setWifiOnly(value);
-    await SyncEngine.schedulePeriodicSync(wifiOnly: value);
+    await SyncEngine.applyBackupSchedule(
+      mode: _backupMode,
+      interval: _autoSyncInterval,
+      wifiOnly: value,
+    );
     if (!mounted) return;
     setState(() => _wifiOnly = value);
   }
 
   Future<void> _openBotSettings() async {
+    if (_syncing) {
+      _showBackupLockNotice();
+      return;
+    }
     final prefs = _prefs ?? await AppPrefs.load();
     if (!mounted) return;
     final result = await BotSettingsDialog.show(
@@ -444,6 +532,10 @@ class _TelebackHomePageState extends State<TelebackHomePage>
   }
 
   Future<void> _pickFolderForRule(SyncRule rule) async {
+    if (_syncing) {
+      _showBackupLockNotice();
+      return;
+    }
     final selected = await FolderPickerSheet.show(
       context,
       currentAlbumId: rule.albumId,
@@ -528,6 +620,8 @@ class _TelebackHomePageState extends State<TelebackHomePage>
               (rule) => ChannelCard(
                 rule: rule,
                 uploadedCount: _uploadedCounts[rule.channelId] ?? 0,
+                isBackingUp: _syncing,
+                onBlockedDuringBackup: _showBackupLockNotice,
                 onToggleEnabled: (enabled) async {
                   await _db.updateRuleEnabled(rule.channelId, enabled);
                   await _loadLocalState();
@@ -672,27 +766,40 @@ class _TelebackHomePageState extends State<TelebackHomePage>
                 const SizedBox(width: 12),
                 Expanded(
                   child: FilledButton.icon(
-                    onPressed: _syncing ? null : _runForegroundSync,
-                    icon: _syncing
-                        ? const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.white,
-                            ),
+                    onPressed: _syncing
+                        ? _stopForegroundBackup
+                        : _startForegroundBackup,
+                    style: _syncing
+                        ? FilledButton.styleFrom(
+                            backgroundColor: theme.colorScheme.error,
+                            foregroundColor: theme.colorScheme.onError,
                           )
-                        : const Icon(Icons.cloud_upload_outlined),
-                    label: Text(_syncing ? 'Syncing...' : 'Sync Now'),
+                        : null,
+                    icon: Icon(
+                      _syncing ? Icons.stop_rounded : Icons.play_arrow_rounded,
+                    ),
+                    label: Text(_syncing ? 'Stop Backup' : 'Start Backup'),
                   ),
                 ),
               ],
             ),
             if (_syncStatus != null) ...[
               const SizedBox(height: 10),
-              Text(
-                _syncStatus!,
-                style: theme.textTheme.bodySmall,
+              Row(
+                children: [
+                  const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _syncStatus!,
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  ),
+                ],
               ),
             ],
           ],
@@ -702,6 +809,10 @@ class _TelebackHomePageState extends State<TelebackHomePage>
   }
 
   Future<void> _setUploadOrder(UploadOrder order) async {
+    if (_syncing) {
+      _showBackupLockNotice();
+      return;
+    }
     final prefs = _prefs ?? await AppPrefs.load();
     await prefs.setUploadOrder(order);
     if (!mounted) return;
@@ -712,15 +823,126 @@ class _TelebackHomePageState extends State<TelebackHomePage>
     final theme = Theme.of(context);
     return Card(
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          SwitchListTile(
-            title: const Text('Wi-Fi Only Background Sync'),
-            subtitle: const Text(
-              'Runs every 15 minutes only on unmetered Wi-Fi when enabled',
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'Backup Mode',
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  _backupMode == BackupMode.auto
+                      ? 'Automatically backs up in the background on schedule.'
+                      : 'Runs only when you tap Start Backup.',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                SegmentedButton<BackupMode>(
+                  showSelectedIcon: false,
+                  segments: BackupMode.values
+                      .map(
+                        (mode) => ButtonSegment<BackupMode>(
+                          value: mode,
+                          label: Text(mode.label),
+                        ),
+                      )
+                      .toList(),
+                  selected: {_backupMode},
+                  onSelectionChanged: (selection) {
+                    if (selection.isNotEmpty) {
+                      _setBackupMode(selection.first);
+                    }
+                  },
+                ),
+              ],
             ),
-            value: _wifiOnly,
-            onChanged: _toggleWifiOnly,
           ),
+          if (_backupMode == BackupMode.manual) ...[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+              child: Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.secondaryContainer,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(
+                      Icons.info_outline,
+                      size: 18,
+                      color: theme.colorScheme.onSecondaryContainer,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Notice: Keep Teleback open during Manual Backup. Do not close the app or leave it in the background for more than 2 minutes, otherwise Android may pause or stop the upload.',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSecondaryContainer,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ] else ...[
+            const Divider(height: 1),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    'Auto Backup Frequency',
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  SegmentedButton<AutoSyncInterval>(
+                    showSelectedIcon: false,
+                    segments: AutoSyncInterval.values
+                        .map(
+                          (interval) => ButtonSegment<AutoSyncInterval>(
+                            value: interval,
+                            label: Text(
+                              interval.label,
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          ),
+                        )
+                        .toList(),
+                    selected: {_autoSyncInterval},
+                    onSelectionChanged: (selection) {
+                      if (selection.isNotEmpty) {
+                        _setAutoSyncInterval(selection.first);
+                      }
+                    },
+                  ),
+                ],
+              ),
+            ),
+            const Divider(height: 1),
+            SwitchListTile(
+              title: const Text('Wi-Fi Only Background Sync'),
+              subtitle: const Text(
+                'Runs in background only on unmetered Wi-Fi when enabled',
+              ),
+              value: _wifiOnly,
+              onChanged: _toggleWifiOnly,
+            ),
+          ],
           const Divider(height: 1),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),

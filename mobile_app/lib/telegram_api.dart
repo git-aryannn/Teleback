@@ -107,6 +107,13 @@ class NetworkUploadException implements Exception {
   String toString() => message;
 }
 
+class BackupCancelledException implements Exception {
+  const BackupCancelledException();
+
+  @override
+  String toString() => 'Backup stopped by user';
+}
+
 class TelegramBotClient {
   TelegramBotClient({
     required String botToken,
@@ -257,6 +264,7 @@ class TelegramBotClient {
   Future<UploadBatchResponse> uploadBatch({
     required int channelId,
     required List<UploadFileItem> items,
+    CancelToken? cancelToken,
   }) async {
     if (items.isEmpty) {
       return const UploadBatchResponse(
@@ -286,6 +294,7 @@ class TelegramBotClient {
         channelId: channelId,
         items: mediaItems,
         asDocuments: false,
+        cancelToken: cancelToken,
       );
       succeeded.addAll(res.succeededFiles);
       failed.addAll(res.failedFiles);
@@ -294,12 +303,19 @@ class TelegramBotClient {
 
     if (docItems.isNotEmpty) {
       if (mediaItems.isNotEmpty) {
+        if (cancelToken?.isCancelled ?? false) {
+          throw const BackupCancelledException();
+        }
         await Future<void>.delayed(const Duration(seconds: 2));
+        if (cancelToken?.isCancelled ?? false) {
+          throw const BackupCancelledException();
+        }
       }
       final res = await _uploadMediaGroupOrSingle(
         channelId: channelId,
         items: docItems,
         asDocuments: true,
+        cancelToken: cancelToken,
       );
       succeeded.addAll(res.succeededFiles);
       failed.addAll(res.failedFiles);
@@ -319,17 +335,25 @@ class TelegramBotClient {
     required int channelId,
     required List<UploadFileItem> items,
     required bool asDocuments,
+    CancelToken? cancelToken,
   }) async {
     if (items.length == 1) {
       final item = items.first;
       try {
-        await _uploadSingle(channelId, item, forceDocument: asDocuments);
+        await _uploadSingle(
+          channelId,
+          item,
+          forceDocument: asDocuments,
+          cancelToken: cancelToken,
+        );
         return UploadBatchResponse(
           uploaded: 1,
           failed: 0,
           succeededFiles: [item.filename],
           failedFiles: const [],
         );
+      } on BackupCancelledException {
+        rethrow;
       } on NetworkUploadException {
         rethrow;
       } catch (e) {
@@ -374,6 +398,7 @@ class TelegramBotClient {
     try {
       await _postWithRateLimitRetry(
         '/sendMediaGroup',
+        cancelToken: cancelToken,
         buildFormData: () async {
           final formData = FormData.fromMap({
             'chat_id': channelId.toString(),
@@ -401,6 +426,8 @@ class TelegramBotClient {
         succeededFiles: items.map((e) => e.filename).toList(),
         failedFiles: const [],
       );
+    } on BackupCancelledException {
+      rethrow;
     } on NetworkUploadException {
       rethrow;
     } on TelegramApiException catch (e) {
@@ -411,13 +438,26 @@ class TelegramBotClient {
     final failed = <String>[];
     String? lastError;
     for (int i = 0; i < items.length; i++) {
+      if (cancelToken?.isCancelled ?? false) {
+        throw const BackupCancelledException();
+      }
       if (i > 0) {
         await Future<void>.delayed(const Duration(seconds: 2));
+        if (cancelToken?.isCancelled ?? false) {
+          throw const BackupCancelledException();
+        }
       }
       final item = items[i];
       try {
-        await _uploadSingle(channelId, item, forceDocument: asDocuments);
+        await _uploadSingle(
+          channelId,
+          item,
+          forceDocument: asDocuments,
+          cancelToken: cancelToken,
+        );
         succeeded.add(item.filename);
+      } on BackupCancelledException {
+        rethrow;
       } on NetworkUploadException {
         rethrow;
       } catch (e) {
@@ -439,9 +479,10 @@ class TelegramBotClient {
     int channelId,
     UploadFileItem item, {
     bool forceDocument = false,
+    CancelToken? cancelToken,
   }) async {
     if (forceDocument) {
-      await _uploadDocument(channelId, item);
+      await _uploadDocument(channelId, item, cancelToken: cancelToken);
       return;
     }
 
@@ -452,6 +493,7 @@ class TelegramBotClient {
     try {
       await _postWithRateLimitRetry(
         endpoint,
+        cancelToken: cancelToken,
         buildFormData: () async {
           final fields = <String, dynamic>{'chat_id': channelId.toString()};
           if (isVideo) {
@@ -476,16 +518,21 @@ class TelegramBotClient {
       );
     } on TelegramApiException catch (e) {
       if (!isVideo && e.statusCode != 429) {
-        await _uploadDocument(channelId, item);
+        await _uploadDocument(channelId, item, cancelToken: cancelToken);
         return;
       }
       rethrow;
     }
   }
 
-  Future<void> _uploadDocument(int channelId, UploadFileItem item) async {
+  Future<void> _uploadDocument(
+    int channelId,
+    UploadFileItem item, {
+    CancelToken? cancelToken,
+  }) async {
     await _postWithRateLimitRetry(
       '/sendDocument',
+      cancelToken: cancelToken,
       buildFormData: () async {
         final fields = <String, dynamic>{'chat_id': channelId.toString()};
         if (item.caption != null && item.caption!.isNotEmpty) {
@@ -510,13 +557,20 @@ class TelegramBotClient {
   Future<Map<String, dynamic>> _postWithRateLimitRetry(
     String endpoint, {
     required Future<FormData> Function() buildFormData,
+    CancelToken? cancelToken,
   }) async {
     const maxAttempts = 4;
     for (int attempt = 0; attempt < maxAttempts; attempt++) {
+      if (cancelToken?.isCancelled ?? false) {
+        throw const BackupCancelledException();
+      }
       try {
         final formData = await buildFormData();
-        final res =
-            await _dio.post<Map<String, dynamic>>(endpoint, data: formData);
+        final res = await _dio.post<Map<String, dynamic>>(
+          endpoint,
+          data: formData,
+          cancelToken: cancelToken,
+        );
         final statusCode = res.statusCode ?? 0;
 
         if (statusCode >= 500) {
@@ -553,6 +607,10 @@ class TelegramBotClient {
           statusCode: res.statusCode,
         );
       } on DioException catch (e) {
+        if (e.type == DioExceptionType.cancel ||
+            (cancelToken?.isCancelled ?? false)) {
+          throw const BackupCancelledException();
+        }
         if (_isTransientNetworkError(e)) {
           if (attempt < maxAttempts - 1) {
             await Future<void>.delayed(Duration(seconds: 3 * (1 << attempt)));
