@@ -1,0 +1,19 @@
+{
+  "name": "Teleback (Flutter + Android + FastAPI)",
+  "image": "ghcr.io/cirruslabs/flutter:stable",
+  "features": {
+    "ghcr.io/devcontainers/features/python:1": {
+      "version": "3.12"
+    }
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "Dart-Code.flutter",
+        "Dart-Code.dart-code",
+        "ms-python.python"
+      ]
+    }
+  },
+  "postCreateCommand": "cd mobile_app && flutter pub get && flutter doctor -v"
+}

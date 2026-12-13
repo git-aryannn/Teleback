@@ -1,0 +1,38 @@
+# OS & IDE
+.DS_Store
+.idea/
+.vscode/
+*.iml
+*.swp
+
+# Python / Backend
+.venv/
+backend/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+backend/.env
+backend/data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Flutter / Dart / Android
+mobile_app/.dart_tool/
+mobile_app/.flutter-plugins
+mobile_app/.flutter-plugins-dependencies
+mobile_app/.packages
+mobile_app/build/
+mobile_app/packages/**/.dart_tool/
+mobile_app/packages/**/build/
+mobile_app/android/.gradle/
+mobile_app/android/local.properties
+mobile_app/android/captures/
+mobile_app/android/app/debug/
+mobile_app/android/app/profile/
+mobile_app/android/app/release/
+*.apk
+*.aab
+*.jks
+*.keystore
+*.hprof

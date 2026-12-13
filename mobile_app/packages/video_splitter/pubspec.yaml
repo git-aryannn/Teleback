@@ -1,0 +1,18 @@
+name: video_splitter
+description: Lossless on-device MP4 video splitter using Android MediaExtractor and MediaMuxer.
+version: 1.0.0
+
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+  flutter: '>=3.22.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.teleback.video_splitter
+        pluginClass: VideoSplitterPlugin
