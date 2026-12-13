@@ -370,6 +370,11 @@ class _TelebackHomePageState extends State<TelebackHomePage>
       await _loadLocalState();
       if (summary.skippedReason != null) {
         _showSnack(summary.skippedReason!);
+      } else if (summary.networkError != null) {
+        _showSnack(
+          'Network error — sync stopped after ${summary.uploadedCount} uploaded. Check internet & retry. (${summary.networkError})',
+          duration: const Duration(seconds: 6),
+        );
       } else {
         final detail = (summary.failedCount > 0 && summary.lastError != null)
             ? ' (${summary.lastError})'
@@ -448,10 +453,13 @@ class _TelebackHomePageState extends State<TelebackHomePage>
     await _loadLocalState();
   }
 
-  void _showSnack(String message) {
+  void _showSnack(
+    String message, {
+    Duration duration = const Duration(seconds: 4),
+  }) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message)),
+      SnackBar(content: Text(message), duration: duration),
     );
   }
 

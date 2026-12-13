@@ -19,8 +19,8 @@ const String kSyncUniqueWorkName = 'teleback_periodic_sync_work';
 void callbackDispatcher() {
   Workmanager().executeTask((task, inputData) async {
     WidgetsFlutterBinding.ensureInitialized();
-    await SyncEngine.runSync(isBackground: true);
-    return true;
+    final summary = await SyncEngine.runSync(isBackground: true);
+    return summary.networkError == null;
   });
 }
 
@@ -30,12 +30,14 @@ class SyncSummary {
     required this.failedCount,
     this.skippedReason,
     this.lastError,
+    this.networkError,
   });
 
   final int uploadedCount;
   final int failedCount;
   final String? skippedReason;
   final String? lastError;
+  final String? networkError;
 }
 
 class SyncEngine {
@@ -129,7 +131,6 @@ class SyncEngine {
       type: RequestType.common,
       filterOption: filterOption,
     );
-    final albumMap = {for (final album in albums) album.id: album};
 
     final api = TelegramBotClient(
       botToken: botToken,
@@ -138,16 +139,27 @@ class SyncEngine {
     int uploadedTotal = 0;
     int failedTotal = 0;
     String? lastError;
+    String? networkError;
 
     for (int rIdx = 0; rIdx < rules.length; rIdx++) {
       final rule = rules[rIdx];
-      final album = albumMap[rule.albumId];
-      if (album == null) continue;
+      final matchingAlbums = albums.where((album) {
+        if (album.id == rule.albumId) return true;
+        if (!album.isAll &&
+            rule.albumName != null &&
+            rule.albumName!.isNotEmpty &&
+            album.name == rule.albumName) {
+          return true;
+        }
+        return false;
+      }).toList();
+      if (matchingAlbums.isEmpty) continue;
 
-      onProgress?.call('Scanning "${album.name}" for ${rule.title}...');
+      final label = rule.albumName ?? matchingAlbums.first.name;
+      onProgress?.call('Scanning "$label" for ${rule.title}...');
       final uploadedIds = await db.getUploadedAssetIds(rule.channelId);
       final pendingAssets = await _collectPendingAssets(
-        album: album,
+        albums: matchingAlbums,
         mediaType: rule.mediaType,
         uploadedIds: uploadedIds,
         uploadOrder: uploadOrder,
@@ -173,46 +185,55 @@ class SyncEngine {
         );
         failedTotal += prepared.missingCount;
 
-        if (prepared.items.isNotEmpty) {
-          try {
-            final res = await api.uploadBatch(
-              channelId: rule.channelId,
-              items: prepared.items,
-            );
-            final succeededIds = _mapFilenamesToAssetIds(
-              prepared.items,
-              res.succeededFiles,
-            );
-            await db.markAssetsUploaded(rule.channelId, succeededIds);
-            uploadedTotal += succeededIds.length;
-            failedTotal += res.failedFiles.length;
-            lastError ??= res.lastError;
-          } catch (e) {
-            failedTotal += prepared.items.length;
-            lastError ??= e.toString();
+        try {
+          if (prepared.items.isNotEmpty) {
+            try {
+              final res = await api.uploadBatch(
+                channelId: rule.channelId,
+                items: prepared.items,
+              );
+              final succeededIds = _mapFilenamesToAssetIds(
+                prepared.items,
+                res.succeededFiles,
+              );
+              await db.markAssetsUploaded(rule.channelId, succeededIds);
+              uploadedTotal += succeededIds.length;
+              failedTotal += res.failedFiles.length;
+              lastError ??= res.lastError;
+            } on NetworkUploadException {
+              rethrow;
+            } catch (e) {
+              failedTotal += prepared.items.length;
+              lastError ??= e.toString();
+            }
           }
-        }
 
-        for (final largeVideo in prepared.largeVideos) {
-          final outcome = await _uploadSplitVideo(
-            api: api,
-            db: db,
-            channelId: rule.channelId,
-            video: largeVideo,
-            onProgress: onProgress,
-          );
-          if (outcome.succeeded) {
-            uploadedTotal++;
-          } else {
-            failedTotal++;
-            lastError ??= outcome.error;
+          for (final largeVideo in prepared.largeVideos) {
+            final outcome = await _uploadSplitVideo(
+              api: api,
+              db: db,
+              channelId: rule.channelId,
+              video: largeVideo,
+              onProgress: onProgress,
+            );
+            if (outcome.succeeded) {
+              uploadedTotal++;
+            } else {
+              failedTotal++;
+              lastError ??= outcome.error;
+            }
           }
+        } on NetworkUploadException catch (e) {
+          networkError = e.message;
+          break;
         }
 
         if (end < pendingAssets.length) {
           await Future<void>.delayed(const Duration(seconds: 3));
         }
       }
+
+      if (networkError != null) break;
 
       if (rIdx < rules.length - 1) {
         await Future<void>.delayed(const Duration(seconds: 3));
@@ -223,26 +244,32 @@ class SyncEngine {
       uploadedCount: uploadedTotal,
       failedCount: failedTotal,
       lastError: lastError,
+      networkError: networkError,
     );
   }
 
   static Future<List<AssetEntity>> _collectPendingAssets({
-    required AssetPathEntity album,
+    required List<AssetPathEntity> albums,
     required MediaFilter mediaType,
     required Set<String> uploadedIds,
     required UploadOrder uploadOrder,
   }) async {
-    final total = await album.assetCountAsync;
     final pending = <AssetEntity>[];
+    final seenIds = <String>{};
 
-    for (int page = 0; page * _pageSize < total; page++) {
-      final assets = await album.getAssetListPaged(page: page, size: _pageSize);
-      if (assets.isEmpty) break;
+    for (final album in albums) {
+      final total = await album.assetCountAsync;
+      for (int page = 0; page * _pageSize < total; page++) {
+        final assets =
+            await album.getAssetListPaged(page: page, size: _pageSize);
+        if (assets.isEmpty) break;
 
-      for (final asset in assets) {
-        if (uploadedIds.contains(asset.id)) continue;
-        if (_matchesFilter(asset.type, mediaType)) {
-          pending.add(asset);
+        for (final asset in assets) {
+          if (uploadedIds.contains(asset.id)) continue;
+          if (!seenIds.add(asset.id)) continue;
+          if (_matchesFilter(asset.type, mediaType)) {
+            pending.add(asset);
+          }
         }
       }
     }
@@ -387,6 +414,8 @@ class SyncEngine {
         succeeded: false,
         error: firstError ?? 'Some split video parts failed to upload.',
       );
+    } on NetworkUploadException {
+      rethrow;
     } catch (e) {
       return _SplitUploadOutcome(succeeded: false, error: e.toString());
     } finally {

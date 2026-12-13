@@ -57,15 +57,33 @@ class _FolderPickerSheetState extends State<FolderPickerSheet> {
       type: RequestType.common,
       filterOption: SyncEngine.buildFilterOption(),
     );
-    final entries = <_AlbumEntry>[];
+    final merged = <String, _AlbumEntry>{};
     for (final path in paths) {
       final count = await path.assetCountAsync;
-      entries.add(_AlbumEntry(path: path, count: count));
+      if (count <= 0) continue;
+      final key = path.isAll ? '__all__${path.id}' : 'name:${path.name}';
+      final existing = merged[key];
+      if (existing == null) {
+        merged[key] = _AlbumEntry(
+          id: path.id,
+          allIds: {path.id},
+          name: path.name,
+          count: count,
+        );
+      } else {
+        existing.allIds.add(path.id);
+        merged[key] = _AlbumEntry(
+          id: existing.id,
+          allIds: existing.allIds,
+          name: existing.name,
+          count: existing.count + count,
+        );
+      }
     }
 
     if (!mounted) return;
     setState(() {
-      _albums = entries;
+      _albums = merged.values.toList();
       _loading = false;
     });
   }
@@ -128,13 +146,13 @@ class _FolderPickerSheetState extends State<FolderPickerSheet> {
       itemCount: _albums.length,
       itemBuilder: (context, index) {
         final entry = _albums[index];
-        final isSelected = entry.path.id == widget.currentAlbumId;
+        final isSelected = entry.allIds.contains(widget.currentAlbumId);
         return ListTile(
           leading: Icon(
             Icons.photo_library_outlined,
             color: isSelected ? Theme.of(context).colorScheme.primary : null,
           ),
-          title: Text(entry.path.name),
+          title: Text(entry.name),
           subtitle: Text('${entry.count} items'),
           trailing: isSelected
               ? Icon(
@@ -144,7 +162,7 @@ class _FolderPickerSheetState extends State<FolderPickerSheet> {
               : null,
           onTap: () {
             Navigator.of(context)
-                .pop(SelectedAlbum(id: entry.path.id, name: entry.path.name));
+                .pop(SelectedAlbum(id: entry.id, name: entry.name));
           },
         );
       },
@@ -153,8 +171,15 @@ class _FolderPickerSheetState extends State<FolderPickerSheet> {
 }
 
 class _AlbumEntry {
-  const _AlbumEntry({required this.path, required this.count});
+  const _AlbumEntry({
+    required this.id,
+    required this.allIds,
+    required this.name,
+    required this.count,
+  });
 
-  final AssetPathEntity path;
+  final String id;
+  final Set<String> allIds;
+  final String name;
   final int count;
 }

@@ -98,6 +98,15 @@ class TelegramApiException implements Exception {
   String toString() => message;
 }
 
+class NetworkUploadException implements Exception {
+  const NetworkUploadException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 class TelegramBotClient {
   TelegramBotClient({
     required String botToken,
@@ -321,6 +330,8 @@ class TelegramBotClient {
           succeededFiles: [item.filename],
           failedFiles: const [],
         );
+      } on NetworkUploadException {
+        rethrow;
       } catch (e) {
         return UploadBatchResponse(
           uploaded: 0,
@@ -390,6 +401,8 @@ class TelegramBotClient {
         succeededFiles: items.map((e) => e.filename).toList(),
         failedFiles: const [],
       );
+    } on NetworkUploadException {
+      rethrow;
     } on TelegramApiException catch (e) {
       if (e.statusCode == 429) rethrow;
     }
@@ -405,6 +418,8 @@ class TelegramBotClient {
       try {
         await _uploadSingle(channelId, item, forceDocument: asDocuments);
         succeeded.add(item.filename);
+      } on NetworkUploadException {
+        rethrow;
       } catch (e) {
         failed.add(item.filename);
         lastError ??= e.toString();
@@ -498,39 +513,76 @@ class TelegramBotClient {
   }) async {
     const maxAttempts = 4;
     for (int attempt = 0; attempt < maxAttempts; attempt++) {
-      final formData = await buildFormData();
-      final res =
-          await _dio.post<Map<String, dynamic>>(endpoint, data: formData);
-      final body = res.data ?? {};
-      if (body['ok'] == true) {
-        return body;
-      }
+      try {
+        final formData = await buildFormData();
+        final res =
+            await _dio.post<Map<String, dynamic>>(endpoint, data: formData);
+        final statusCode = res.statusCode ?? 0;
 
-      final params = body['parameters'] as Map<String, dynamic>?;
-      final retryAfter = params?['retry_after'];
-      if ((res.statusCode == 429 || retryAfter != null) && retryAfter != null) {
-        if (attempt < maxAttempts - 1) {
-          await Future<void>.delayed(
-            Duration(seconds: (retryAfter as num).toInt() + 2),
+        if (statusCode >= 500) {
+          if (attempt < maxAttempts - 1) {
+            await Future<void>.delayed(Duration(seconds: 3 * (1 << attempt)));
+            continue;
+          }
+          throw NetworkUploadException(
+            'Telegram server error (HTTP $statusCode)',
           );
-          continue;
         }
-        throw TelegramApiException(
-          body['description'] as String? ?? 'Telegram rate limit exceeded',
-          statusCode: 429,
-        );
-      }
 
-      throw TelegramApiException(
-        body['description'] as String? ?? 'Telegram API upload failed',
-        statusCode: res.statusCode,
-      );
+        final body = res.data ?? {};
+        if (body['ok'] == true) {
+          return body;
+        }
+
+        final params = body['parameters'] as Map<String, dynamic>?;
+        final retryAfter = params?['retry_after'];
+        if ((statusCode == 429 || retryAfter != null) && retryAfter != null) {
+          if (attempt < maxAttempts - 1) {
+            await Future<void>.delayed(
+              Duration(seconds: (retryAfter as num).toInt() + 2),
+            );
+            continue;
+          }
+          throw NetworkUploadException(
+            body['description'] as String? ?? 'Telegram rate limit exceeded',
+          );
+        }
+
+        throw TelegramApiException(
+          body['description'] as String? ?? 'Telegram API upload failed',
+          statusCode: res.statusCode,
+        );
+      } on DioException catch (e) {
+        if (_isTransientNetworkError(e)) {
+          if (attempt < maxAttempts - 1) {
+            await Future<void>.delayed(Duration(seconds: 3 * (1 << attempt)));
+            continue;
+          }
+          throw NetworkUploadException(
+            e.message ?? e.error?.toString() ?? 'Network connection failed',
+          );
+        }
+        rethrow;
+      }
     }
 
-    throw const TelegramApiException(
-      'Telegram rate limit exceeded',
-      statusCode: 429,
-    );
+    throw const NetworkUploadException('Upload failed after retries');
+  }
+
+  static bool _isTransientNetworkError(DioException e) {
+    return switch (e.type) {
+      DioExceptionType.connectionTimeout ||
+      DioExceptionType.sendTimeout ||
+      DioExceptionType.receiveTimeout ||
+      DioExceptionType.connectionError ||
+      DioExceptionType.unknown =>
+        true,
+      DioExceptionType.badCertificate ||
+      DioExceptionType.badResponse ||
+      DioExceptionType.cancel =>
+        false,
+      _ => false,
+    };
   }
 
   static String _formatUserDisplay(Map<String, dynamic> sender) {
