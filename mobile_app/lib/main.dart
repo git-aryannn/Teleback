@@ -66,6 +66,7 @@ class _TelebackHomePageState extends State<TelebackHomePage>
   bool _pollingUpdates = false;
   bool _syncing = false;
   String? _syncStatus;
+  String? _networkErrorNotice;
   List<SyncRule> _rules = const [];
   Map<int, int> _uploadedCounts = const {};
   AppPermissionState _permissions = const AppPermissionState(
@@ -92,6 +93,7 @@ class _TelebackHomePageState extends State<TelebackHomePage>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _checkPermissionsStatus();
+      _loadLocalState();
       _pollTelegramUpdates();
     }
   }
@@ -109,6 +111,7 @@ class _TelebackHomePageState extends State<TelebackHomePage>
       _uploadOrder = prefs.uploadOrder;
       _backupMode = prefs.backupMode;
       _autoSyncInterval = prefs.autoSyncInterval;
+      _networkErrorNotice = prefs.lastNetworkError;
     });
     await _requestAllPermissions();
     await _loadLocalState();
@@ -205,12 +208,15 @@ class _TelebackHomePageState extends State<TelebackHomePage>
   }
 
   Future<void> _loadLocalState() async {
+    final prefs = await AppPrefs.load();
     final rules = await _db.getAllRules();
     final counts = await _db.getUploadedCountsByChannel();
     if (!mounted) return;
     setState(() {
+      _prefs = prefs;
       _rules = rules;
       _uploadedCounts = counts;
+      _networkErrorNotice = prefs.lastNetworkError;
     });
   }
 
@@ -384,14 +390,26 @@ class _TelebackHomePageState extends State<TelebackHomePage>
     setState(() => _syncStatus = 'Stopping backup...');
   }
 
+  Future<void> _dismissNetworkError() async {
+    final prefs = _prefs ?? await AppPrefs.load();
+    await prefs.setLastNetworkError(null);
+    if (!mounted) return;
+    setState(() => _networkErrorNotice = null);
+  }
+
   Future<void> _startForegroundBackup() async {
     if (_syncing) return;
     if (_backupMode == BackupMode.auto) {
       await _requestAutoBackupPermissions();
     }
+    final prefs = _prefs ?? await AppPrefs.load();
+    await prefs.setLastNetworkError(null);
+    if (!mounted) return;
     setState(() {
+      _prefs = prefs;
       _syncing = true;
       _syncStatus = 'Preparing backup...';
+      _networkErrorNotice = null;
     });
 
     try {
@@ -412,10 +430,13 @@ class _TelebackHomePageState extends State<TelebackHomePage>
           'Backup stopped (${summary.uploadedCount} uploaded). Tap Start Backup to resume.',
         );
       } else if (summary.networkError != null) {
-        _showSnack(
-          'Network error — backup stopped after ${summary.uploadedCount} uploaded. Check internet & retry. (${summary.networkError})',
-          duration: const Duration(seconds: 6),
-        );
+        if (mounted && _networkErrorNotice == null) {
+          setState(() {
+            _networkErrorNotice =
+                'Backup stopped due to a network error after ${summary.uploadedCount} uploaded. Check internet & retry. (${summary.networkError})';
+          });
+        }
+        _showSnack('Network error — backup paused. Tap Retry to resume.');
       } else {
         final detail = (summary.failedCount > 0 && summary.lastError != null)
             ? ' (${summary.lastError})'
@@ -802,8 +823,82 @@ class _TelebackHomePageState extends State<TelebackHomePage>
                 ],
               ),
             ],
+            if (!_syncing && _networkErrorNotice != null) ...[
+              const SizedBox(height: 12),
+              _buildNetworkErrorBanner(theme, _networkErrorNotice!),
+            ],
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildNetworkErrorBanner(ThemeData theme, String message) {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.errorContainer,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: theme.colorScheme.error.withValues(alpha: 0.35),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.wifi_off_rounded,
+                size: 18,
+                color: theme.colorScheme.onErrorContainer,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Network Error — Backup Paused',
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    color: theme.colorScheme.onErrorContainer,
+                  ),
+                ),
+              ),
+              IconButton(
+                onPressed: _dismissNetworkError,
+                tooltip: 'Dismiss',
+                icon: Icon(
+                  Icons.close_rounded,
+                  size: 18,
+                  color: theme.colorScheme.onErrorContainer,
+                ),
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            message,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onErrorContainer,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: FilledButton.icon(
+              onPressed: _startForegroundBackup,
+              style: FilledButton.styleFrom(
+                backgroundColor: theme.colorScheme.error,
+                foregroundColor: theme.colorScheme.onError,
+                visualDensity: VisualDensity.compact,
+              ),
+              icon: const Icon(Icons.refresh_rounded, size: 18),
+              label: const Text('Retry Backup'),
+            ),
+          ),
+        ],
       ),
     );
   }

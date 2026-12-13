@@ -355,6 +355,17 @@ class SyncEngine {
         }
       }
 
+      if (networkError != null) {
+        final prefix = isBackground
+            ? 'Auto backup stopped due to a network error'
+            : 'Backup stopped due to a network error';
+        await prefs.setLastNetworkError(
+          '$prefix after $uploadedTotal uploaded. Check internet & retry. ($networkError)',
+        );
+      } else if (!cancelledByUser) {
+        await prefs.setLastNetworkError(null);
+      }
+
       return SyncSummary(
         uploadedCount: uploadedTotal,
         failedCount: failedTotal,

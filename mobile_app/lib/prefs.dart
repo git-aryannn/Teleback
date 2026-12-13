@@ -70,6 +70,7 @@ class AppPrefs {
   static const String _keyBackupMode = 'backup_mode';
   static const String _keyAutoSyncInterval = 'auto_sync_interval';
   static const String _keyTgApiBaseUrl = 'tg_api_base_url';
+  static const String _keyLastNetworkError = 'last_network_error';
 
   static const String defaultTgApiBaseUrl = 'https://api.telegram.org';
 
@@ -97,6 +98,7 @@ class AppPrefs {
       BackupMode.fromKey(_prefs.getString(_keyBackupMode));
   AutoSyncInterval get autoSyncInterval =>
       AutoSyncInterval.fromKey(_prefs.getString(_keyAutoSyncInterval));
+  String? get lastNetworkError => _prefs.getString(_keyLastNetworkError);
 
   bool get hasBot =>
       botToken != null &&
@@ -145,6 +147,7 @@ class AppPrefs {
     await _prefs.remove(_keyBotUsername);
     await _prefs.remove(_keyBotName);
     await _prefs.remove(_keyLastUpdateOffset);
+    await _prefs.remove(_keyLastNetworkError);
     await clearAccountLink();
   }
 
@@ -190,6 +193,15 @@ class AppPrefs {
       await _prefs.remove(_keyTgApiBaseUrl);
     } else {
       await _prefs.setString(_keyTgApiBaseUrl, cleaned);
+    }
+  }
+
+  Future<void> setLastNetworkError(String? message) async {
+    final cleaned = message?.trim();
+    if (cleaned == null || cleaned.isEmpty) {
+      await _prefs.remove(_keyLastNetworkError);
+    } else {
+      await _prefs.setString(_keyLastNetworkError, cleaned);
     }
   }
 }
