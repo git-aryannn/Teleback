@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:http_parser/http_parser.dart';
@@ -79,6 +80,7 @@ class UploadBatchResponse {
     required this.succeededFiles,
     required this.failedFiles,
     this.lastError,
+    this.abortedByNetworkError = false,
   });
 
   final int uploaded;
@@ -86,6 +88,7 @@ class UploadBatchResponse {
   final List<String> succeededFiles;
   final List<String> failedFiles;
   final String? lastError;
+  final bool abortedByNetworkError;
 }
 
 class TelegramApiException implements Exception {
@@ -98,22 +101,78 @@ class TelegramApiException implements Exception {
   String toString() => message;
 }
 
+class TelegramNetworkException implements Exception {
+  const TelegramNetworkException(this.message, {this.cause});
+
+  final String message;
+  final Object? cause;
+
+  @override
+  String toString() => message;
+}
+
 class TelegramBotClient {
+  static const int defaultCloudMaxGroupPayloadBytes = 45 * 1024 * 1024;
+  static const int maxGroupItemCount = 10;
+
   TelegramBotClient({
     required String botToken,
     String baseUrl = 'https://api.telegram.org',
-  }) : _dio = Dio(
-          BaseOptions(
-            baseUrl:
-                '${baseUrl.trim().replaceAll(RegExp(r'/+$'), '')}/bot${botToken.trim()}',
-            connectTimeout: const Duration(seconds: 30),
-            sendTimeout: const Duration(minutes: 5),
-            receiveTimeout: const Duration(minutes: 5),
-            validateStatus: (status) => status != null && status < 600,
-          ),
-        );
+    Dio? dio,
+    Duration retryBaseDelay = const Duration(seconds: 2),
+  })  : _isCloudApi = _normalizeBaseUrl(baseUrl) == 'https://api.telegram.org',
+        _retryBaseDelay = retryBaseDelay,
+        _dio = dio ??
+            Dio(
+              BaseOptions(
+                baseUrl:
+                    '${_normalizeBaseUrl(baseUrl)}/bot${botToken.trim()}',
+                connectTimeout: const Duration(seconds: 30),
+                sendTimeout: const Duration(minutes: 5),
+                receiveTimeout: const Duration(minutes: 5),
+                validateStatus: (status) => status != null && status < 600,
+              ),
+            );
 
   final Dio _dio;
+  final bool _isCloudApi;
+  final Duration _retryBaseDelay;
+
+  static String _normalizeBaseUrl(String baseUrl) =>
+      baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+
+  /// Splits [items] into sub-batches that fit within Telegram's per-album
+  /// item limit and optional total payload byte limit.
+  static List<List<UploadFileItem>> chunkItemsForUpload(
+    List<UploadFileItem> items, {
+    int maxItems = maxGroupItemCount,
+    int? maxBytes,
+  }) {
+    if (items.isEmpty) return const [];
+    final chunks = <List<UploadFileItem>>[];
+    var current = <UploadFileItem>[];
+    int currentBytes = 0;
+
+    for (final item in items) {
+      final itemBytes = item.fileSizeBytes;
+      final exceedsCount = current.length >= maxItems;
+      final exceedsBytes = maxBytes != null &&
+          current.isNotEmpty &&
+          currentBytes + itemBytes > maxBytes;
+      if (exceedsCount || exceedsBytes) {
+        chunks.add(current);
+        current = <UploadFileItem>[];
+        currentBytes = 0;
+      }
+      current.add(item);
+      currentBytes += itemBytes;
+    }
+
+    if (current.isNotEmpty) {
+      chunks.add(current);
+    }
+    return chunks;
+  }
 
   static String tgConnectDeepLink(String botUsername, String authToken) =>
       'tg://resolve?domain=$botUsername&start=$authToken';
@@ -248,6 +307,8 @@ class TelegramBotClient {
   Future<UploadBatchResponse> uploadBatch({
     required int channelId,
     required List<UploadFileItem> items,
+    int? maxGroupPayloadBytes,
+    void Function(String status)? onStatus,
   }) async {
     if (items.isEmpty) {
       return const UploadBatchResponse(
@@ -257,6 +318,9 @@ class TelegramBotClient {
         failedFiles: [],
       );
     }
+
+    final effectiveMaxBytes = maxGroupPayloadBytes ??
+        (_isCloudApi ? defaultCloudMaxGroupPayloadBytes : null);
 
     final mediaItems = <UploadFileItem>[];
     final docItems = <UploadFileItem>[];
@@ -272,29 +336,39 @@ class TelegramBotClient {
     final failed = <String>[];
     String? lastError;
 
-    if (mediaItems.isNotEmpty) {
-      final res = await _uploadMediaGroupOrSingle(
-        channelId: channelId,
-        items: mediaItems,
-        asDocuments: false,
-      );
-      succeeded.addAll(res.succeededFiles);
-      failed.addAll(res.failedFiles);
-      lastError ??= res.lastError;
-    }
+    final subGroups = <(List<UploadFileItem>, bool)>[
+      for (final chunk
+          in chunkItemsForUpload(mediaItems, maxBytes: effectiveMaxBytes))
+        (chunk, false),
+      for (final chunk
+          in chunkItemsForUpload(docItems, maxBytes: effectiveMaxBytes))
+        (chunk, true),
+    ];
 
-    if (docItems.isNotEmpty) {
-      if (mediaItems.isNotEmpty) {
+    for (int idx = 0; idx < subGroups.length; idx++) {
+      if (idx > 0) {
         await Future<void>.delayed(const Duration(seconds: 2));
       }
+      final (groupItems, asDocuments) = subGroups[idx];
       final res = await _uploadMediaGroupOrSingle(
         channelId: channelId,
-        items: docItems,
-        asDocuments: true,
+        items: groupItems,
+        asDocuments: asDocuments,
+        onStatus: onStatus,
       );
       succeeded.addAll(res.succeededFiles);
       failed.addAll(res.failedFiles);
       lastError ??= res.lastError;
+      if (res.abortedByNetworkError) {
+        return UploadBatchResponse(
+          uploaded: succeeded.length,
+          failed: failed.length,
+          succeededFiles: succeeded,
+          failedFiles: failed,
+          lastError: res.lastError ?? lastError,
+          abortedByNetworkError: true,
+        );
+      }
     }
 
     return UploadBatchResponse(
@@ -310,16 +384,31 @@ class TelegramBotClient {
     required int channelId,
     required List<UploadFileItem> items,
     required bool asDocuments,
+    void Function(String status)? onStatus,
   }) async {
     if (items.length == 1) {
       final item = items.first;
       try {
-        await _uploadSingle(channelId, item, forceDocument: asDocuments);
+        await _uploadSingle(
+          channelId,
+          item,
+          forceDocument: asDocuments,
+          onStatus: onStatus,
+        );
         return UploadBatchResponse(
           uploaded: 1,
           failed: 0,
           succeededFiles: [item.filename],
           failedFiles: const [],
+        );
+      } on TelegramNetworkException catch (e) {
+        return UploadBatchResponse(
+          uploaded: 0,
+          failed: 1,
+          succeededFiles: const [],
+          failedFiles: [item.filename],
+          lastError: e.message,
+          abortedByNetworkError: true,
         );
       } catch (e) {
         return UploadBatchResponse(
@@ -361,8 +450,9 @@ class TelegramBotClient {
     }
 
     try {
-      await _postWithRateLimitRetry(
+      await _postWithRetry(
         '/sendMediaGroup',
+        onStatus: onStatus,
         buildFormData: () async {
           final formData = FormData.fromMap({
             'chat_id': channelId.toString(),
@@ -390,6 +480,15 @@ class TelegramBotClient {
         succeededFiles: items.map((e) => e.filename).toList(),
         failedFiles: const [],
       );
+    } on TelegramNetworkException catch (e) {
+      return UploadBatchResponse(
+        uploaded: 0,
+        failed: items.length,
+        succeededFiles: const [],
+        failedFiles: items.map((e) => e.filename).toList(),
+        lastError: e.message,
+        abortedByNetworkError: true,
+      );
     } on TelegramApiException catch (e) {
       if (e.statusCode == 429) rethrow;
     }
@@ -403,8 +502,23 @@ class TelegramBotClient {
       }
       final item = items[i];
       try {
-        await _uploadSingle(channelId, item, forceDocument: asDocuments);
+        await _uploadSingle(
+          channelId,
+          item,
+          forceDocument: asDocuments,
+          onStatus: onStatus,
+        );
         succeeded.add(item.filename);
+      } on TelegramNetworkException catch (e) {
+        failed.add(item.filename);
+        return UploadBatchResponse(
+          uploaded: succeeded.length,
+          failed: failed.length,
+          succeededFiles: succeeded,
+          failedFiles: failed,
+          lastError: e.message,
+          abortedByNetworkError: true,
+        );
       } catch (e) {
         failed.add(item.filename);
         lastError ??= e.toString();
@@ -424,9 +538,10 @@ class TelegramBotClient {
     int channelId,
     UploadFileItem item, {
     bool forceDocument = false,
+    void Function(String status)? onStatus,
   }) async {
     if (forceDocument) {
-      await _uploadDocument(channelId, item);
+      await _uploadDocument(channelId, item, onStatus: onStatus);
       return;
     }
 
@@ -435,8 +550,9 @@ class TelegramBotClient {
     final field = isVideo ? 'video' : 'photo';
 
     try {
-      await _postWithRateLimitRetry(
+      await _postWithRetry(
         endpoint,
+        onStatus: onStatus,
         buildFormData: () async {
           final fields = <String, dynamic>{'chat_id': channelId.toString()};
           if (isVideo) {
@@ -461,16 +577,21 @@ class TelegramBotClient {
       );
     } on TelegramApiException catch (e) {
       if (!isVideo && e.statusCode != 429) {
-        await _uploadDocument(channelId, item);
+        await _uploadDocument(channelId, item, onStatus: onStatus);
         return;
       }
       rethrow;
     }
   }
 
-  Future<void> _uploadDocument(int channelId, UploadFileItem item) async {
-    await _postWithRateLimitRetry(
+  Future<void> _uploadDocument(
+    int channelId,
+    UploadFileItem item, {
+    void Function(String status)? onStatus,
+  }) async {
+    await _postWithRetry(
       '/sendDocument',
+      onStatus: onStatus,
       buildFormData: () async {
         final fields = <String, dynamic>{'chat_id': channelId.toString()};
         if (item.caption != null && item.caption!.isNotEmpty) {
@@ -492,45 +613,180 @@ class TelegramBotClient {
     );
   }
 
-  Future<Map<String, dynamic>> _postWithRateLimitRetry(
+  Future<Map<String, dynamic>> _postWithRetry(
     String endpoint, {
     required Future<FormData> Function() buildFormData,
+    void Function(String status)? onStatus,
   }) async {
-    const maxAttempts = 4;
-    for (int attempt = 0; attempt < maxAttempts; attempt++) {
-      final formData = await buildFormData();
-      final res =
-          await _dio.post<Map<String, dynamic>>(endpoint, data: formData);
-      final body = res.data ?? {};
-      if (body['ok'] == true) {
-        return body;
-      }
+    const maxNetworkRetries = 3;
+    const maxRateLimitRetries = 3;
+    int networkFailures = 0;
+    int rateLimitFailures = 0;
 
-      final params = body['parameters'] as Map<String, dynamic>?;
-      final retryAfter = params?['retry_after'];
-      if ((res.statusCode == 429 || retryAfter != null) && retryAfter != null) {
-        if (attempt < maxAttempts - 1) {
+    while (true) {
+      try {
+        final formData = await buildFormData();
+        final res =
+            await _dio.post<Map<String, dynamic>>(endpoint, data: formData);
+        final status = res.statusCode ?? 0;
+
+        if (status == 502 || status == 503 || status == 504) {
+          if (networkFailures < maxNetworkRetries) {
+            networkFailures++;
+            onStatus?.call(
+              'Network/server unreachable (HTTP $status), retrying ($networkFailures/$maxNetworkRetries)...',
+            );
+            await Future<void>.delayed(
+              _retryBaseDelay * (1 << (networkFailures - 1)),
+            );
+            continue;
+          }
+          throw TelegramNetworkException(
+            'Telegram server temporarily unreachable (HTTP $status). Please check your connection and try again.',
+          );
+        }
+
+        final body = res.data ?? {};
+        if (body['ok'] == true) {
+          return body;
+        }
+
+        final params = body['parameters'] as Map<String, dynamic>?;
+        final retryAfter = params?['retry_after'];
+        if ((res.statusCode == 429 || retryAfter != null) &&
+            retryAfter != null) {
+          if (rateLimitFailures < maxRateLimitRetries) {
+            rateLimitFailures++;
+            final waitSeconds = (retryAfter as num).toInt() + 2;
+            onStatus?.call(
+              'Telegram rate limit hit, waiting ${waitSeconds}s to retry...',
+            );
+            await Future<void>.delayed(Duration(seconds: waitSeconds));
+            continue;
+          }
+          throw TelegramApiException(
+            body['description'] as String? ?? 'Telegram rate limit exceeded',
+            statusCode: 429,
+          );
+        }
+
+        throw TelegramApiException(
+          body['description'] as String? ?? 'Telegram API upload failed',
+          statusCode: res.statusCode,
+        );
+      } on DioException catch (e) {
+        if (isNetworkDioException(e)) {
+          if (networkFailures < maxNetworkRetries) {
+            networkFailures++;
+            onStatus?.call(
+              'Network issue, retrying upload ($networkFailures/$maxNetworkRetries)...',
+            );
+            await Future<void>.delayed(
+              _retryBaseDelay * (1 << (networkFailures - 1)),
+            );
+            continue;
+          }
+          throw TelegramNetworkException(formatDioNetworkError(e), cause: e);
+        }
+        throw TelegramApiException(
+          e.message ?? 'Telegram API request failed',
+          statusCode: e.response?.statusCode,
+        );
+      } on SocketException catch (e) {
+        if (networkFailures < maxNetworkRetries) {
+          networkFailures++;
+          onStatus?.call(
+            'Network issue, retrying upload ($networkFailures/$maxNetworkRetries)...',
+          );
           await Future<void>.delayed(
-            Duration(seconds: (retryAfter as num).toInt() + 2),
+            _retryBaseDelay * (1 << (networkFailures - 1)),
           );
           continue;
         }
-        throw TelegramApiException(
-          body['description'] as String? ?? 'Telegram rate limit exceeded',
-          statusCode: 429,
+        throw TelegramNetworkException(
+          'Network connection lost: ${e.message}',
+          cause: e,
+        );
+      } on HttpException catch (e) {
+        if (networkFailures < maxNetworkRetries) {
+          networkFailures++;
+          onStatus?.call(
+            'Network issue, retrying upload ($networkFailures/$maxNetworkRetries)...',
+          );
+          await Future<void>.delayed(
+            _retryBaseDelay * (1 << (networkFailures - 1)),
+          );
+          continue;
+        }
+        throw TelegramNetworkException(
+          'Network HTTP error: ${e.message}',
+          cause: e,
+        );
+      } on HandshakeException catch (e) {
+        if (networkFailures < maxNetworkRetries) {
+          networkFailures++;
+          onStatus?.call(
+            'Network issue, retrying upload ($networkFailures/$maxNetworkRetries)...',
+          );
+          await Future<void>.delayed(
+            _retryBaseDelay * (1 << (networkFailures - 1)),
+          );
+          continue;
+        }
+        throw TelegramNetworkException(
+          'Network SSL handshake failed: ${e.message}',
+          cause: e,
         );
       }
-
-      throw TelegramApiException(
-        body['description'] as String? ?? 'Telegram API upload failed',
-        statusCode: res.statusCode,
-      );
     }
+  }
 
-    throw const TelegramApiException(
-      'Telegram rate limit exceeded',
-      statusCode: 429,
-    );
+  static bool isNetworkDioException(DioException e) {
+    switch (e.type) {
+      case DioExceptionType.connectionTimeout:
+      case DioExceptionType.sendTimeout:
+      case DioExceptionType.receiveTimeout:
+      case DioExceptionType.connectionError:
+      case DioExceptionType.badCertificate:
+        return true;
+      case DioExceptionType.unknown:
+        return e.error is SocketException ||
+            e.error is HttpException ||
+            e.error is HandshakeException ||
+            e.error is TlsException ||
+            e.response == null;
+      case DioExceptionType.badResponse:
+        final code = e.response?.statusCode;
+        return code == 502 || code == 503 || code == 504;
+      case DioExceptionType.cancel:
+      default:
+        return false;
+    }
+  }
+
+  static String formatDioNetworkError(DioException e) {
+    switch (e.type) {
+      case DioExceptionType.connectionTimeout:
+        return 'Network timeout while connecting to Telegram.';
+      case DioExceptionType.sendTimeout:
+        return 'Network timeout while uploading media to Telegram.';
+      case DioExceptionType.receiveTimeout:
+        return 'Network timeout waiting for Telegram response.';
+      case DioExceptionType.connectionError:
+        return 'No internet connection or unable to reach Telegram.';
+      case DioExceptionType.badCertificate:
+        return 'Secure connection to Telegram failed.';
+      case DioExceptionType.badResponse:
+        return 'Telegram server unreachable (HTTP ${e.response?.statusCode}).';
+      case DioExceptionType.unknown:
+      case DioExceptionType.cancel:
+      default:
+        if (e.error is SocketException) {
+          final sock = e.error! as SocketException;
+          return 'Network error: ${sock.message}';
+        }
+        return 'Network connection lost while uploading.';
+    }
   }
 
   static String _formatUserDisplay(Map<String, dynamic> sender) {

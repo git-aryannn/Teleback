@@ -1,6 +1,7 @@
 import 'dart:collection';
 import 'dart:io';
 
+import 'package:dio/dio.dart';
 import 'package:flutter/widgets.dart';
 import 'package:mime/mime.dart';
 import 'package:path/path.dart' as p;
@@ -19,8 +20,8 @@ const String kSyncUniqueWorkName = 'teleback_periodic_sync_work';
 void callbackDispatcher() {
   Workmanager().executeTask((task, inputData) async {
     WidgetsFlutterBinding.ensureInitialized();
-    await SyncEngine.runSync(isBackground: true);
-    return true;
+    final summary = await SyncEngine.runSync(isBackground: true);
+    return !summary.stoppedByNetworkError;
   });
 }
 
@@ -30,12 +31,14 @@ class SyncSummary {
     required this.failedCount,
     this.skippedReason,
     this.lastError,
+    this.stoppedByNetworkError = false,
   });
 
   final int uploadedCount;
   final int failedCount;
   final String? skippedReason;
   final String? lastError;
+  final bool stoppedByNetworkError;
 }
 
 class SyncEngine {
@@ -103,7 +106,14 @@ class SyncEngine {
     if (isBackground) {
       await PhotoManager.setIgnorePermissionCheck(true);
     } else {
-      final permission = await PhotoManager.requestPermissionExtend();
+      final permission = await PhotoManager.requestPermissionExtend(
+        requestOption: const PermissionRequestOption(
+          androidPermission: AndroidPermission(
+            type: RequestType.common,
+            mediaLocation: false,
+          ),
+        ),
+      );
       if (!permission.hasAccess) {
         return const SyncSummary(
           uploadedCount: 0,
@@ -125,29 +135,56 @@ class SyncEngine {
 
     final uploadOrder = prefs.uploadOrder;
     final filterOption = buildFilterOption(uploadOrder: uploadOrder);
-    final albums = await PhotoManager.getAssetPathList(
-      type: RequestType.common,
-      filterOption: filterOption,
+    final bool needsImages = rules.any(
+      (r) => r.mediaType == MediaFilter.photos || r.mediaType == MediaFilter.both,
     );
-    final albumMap = {for (final album in albums) album.id: album};
+    final bool needsVideos = rules.any(
+      (r) => r.mediaType == MediaFilter.videos || r.mediaType == MediaFilter.both,
+    );
+
+    final imageAlbums = needsImages
+        ? await PhotoManager.getAssetPathList(
+            type: RequestType.image,
+            filterOption: filterOption,
+          )
+        : const <AssetPathEntity>[];
+    final videoAlbums = needsVideos
+        ? await PhotoManager.getAssetPathList(
+            type: RequestType.video,
+            filterOption: filterOption,
+          )
+        : const <AssetPathEntity>[];
+
+    final imageAlbumMap = {for (final album in imageAlbums) album.id: album};
+    final videoAlbumMap = {for (final album in videoAlbums) album.id: album};
 
     final api = TelegramBotClient(
       botToken: botToken,
       baseUrl: prefs.tgApiBaseUrl,
     );
+    final isCloudBotApi = prefs.tgApiBaseUrl == AppPrefs.defaultTgApiBaseUrl;
     int uploadedTotal = 0;
     int failedTotal = 0;
     String? lastError;
 
     for (int rIdx = 0; rIdx < rules.length; rIdx++) {
       final rule = rules[rIdx];
-      final album = albumMap[rule.albumId];
-      if (album == null) continue;
+      final imageAlbum = (rule.mediaType == MediaFilter.photos ||
+              rule.mediaType == MediaFilter.both)
+          ? imageAlbumMap[rule.albumId]
+          : null;
+      final videoAlbum = (rule.mediaType == MediaFilter.videos ||
+              rule.mediaType == MediaFilter.both)
+          ? videoAlbumMap[rule.albumId]
+          : null;
+      if (imageAlbum == null && videoAlbum == null) continue;
 
-      onProgress?.call('Scanning "${album.name}" for ${rule.title}...');
+      final albumLabel = imageAlbum?.name ?? videoAlbum?.name ?? rule.albumName ?? 'folder';
+      onProgress?.call('Scanning "$albumLabel" for ${rule.title}...');
       final uploadedIds = await db.getUploadedAssetIds(rule.channelId);
       final pendingAssets = await _collectPendingAssets(
-        album: album,
+        imageAlbum: imageAlbum,
+        videoAlbum: videoAlbum,
         mediaType: rule.mediaType,
         uploadedIds: uploadedIds,
         uploadOrder: uploadOrder,
@@ -165,48 +202,42 @@ class SyncEngine {
           'Uploading ${i + 1}–$end of ${pendingAssets.length} to ${rule.title}...',
         );
 
-        final isCloudBotApi =
-            prefs.tgApiBaseUrl == AppPrefs.defaultTgApiBaseUrl;
         final prepared = await _prepareBatch(
           chunk,
           splitVideosOverBytes: isCloudBotApi ? _cloudVideoLimitBytes : null,
         );
         failedTotal += prepared.missingCount;
 
-        if (prepared.items.isNotEmpty) {
-          try {
-            final res = await api.uploadBatch(
-              channelId: rule.channelId,
-              items: prepared.items,
-            );
-            final succeededIds = _mapFilenamesToAssetIds(
-              prepared.items,
-              res.succeededFiles,
-            );
-            await db.markAssetsUploaded(rule.channelId, succeededIds);
-            uploadedTotal += succeededIds.length;
-            failedTotal += res.failedFiles.length;
-            lastError ??= res.lastError;
-          } catch (e) {
-            failedTotal += prepared.items.length;
-            lastError ??= e.toString();
-          }
-        }
-
-        for (final largeVideo in prepared.largeVideos) {
-          final outcome = await _uploadSplitVideo(
+        final batchResult = await uploadPreparedChunk(
+          items: prepared.items,
+          largeVideos: prepared.largeVideos,
+          uploadBatch: (items) => api.uploadBatch(
+            channelId: rule.channelId,
+            items: items,
+            onStatus: onProgress,
+          ),
+          markUploaded: (assetIds) =>
+              db.markAssetsUploaded(rule.channelId, assetIds),
+          uploadLargeVideo: (video) => _uploadSplitVideo(
             api: api,
             db: db,
             channelId: rule.channelId,
-            video: largeVideo,
+            video: video,
             onProgress: onProgress,
+          ),
+        );
+
+        uploadedTotal += batchResult.uploadedCount;
+        failedTotal += batchResult.failedCount;
+        lastError ??= batchResult.lastError;
+
+        if (batchResult.stoppedByNetworkError) {
+          return SyncSummary(
+            uploadedCount: uploadedTotal,
+            failedCount: failedTotal,
+            lastError: batchResult.lastError ?? lastError,
+            stoppedByNetworkError: true,
           );
-          if (outcome.succeeded) {
-            uploadedTotal++;
-          } else {
-            failedTotal++;
-            lastError ??= outcome.error;
-          }
         }
 
         if (end < pendingAssets.length) {
@@ -226,26 +257,126 @@ class SyncEngine {
     );
   }
 
+  /// Uploads a prepared chunk's regular items and large split videos,
+  /// stopping immediately (without advancing to remaining items) if a
+  /// network error occurs after retries.
+  static Future<SyncSummary> uploadPreparedChunk({
+    required List<UploadFileItem> items,
+    required List<LargeVideoTask> largeVideos,
+    required Future<UploadBatchResponse> Function(List<UploadFileItem> items)
+        uploadBatch,
+    required Future<void> Function(List<String> assetIds) markUploaded,
+    required Future<SplitUploadOutcome> Function(LargeVideoTask video)
+        uploadLargeVideo,
+  }) async {
+    int uploaded = 0;
+    int failed = 0;
+    String? lastError;
+
+    if (items.isNotEmpty) {
+      try {
+        final res = await uploadBatch(items);
+        final succeededIds = _mapFilenamesToAssetIds(
+          items,
+          res.succeededFiles,
+        );
+        await markUploaded(succeededIds);
+        uploaded += succeededIds.length;
+        failed += res.failedFiles.length;
+        lastError ??= res.lastError;
+        if (res.abortedByNetworkError) {
+          return SyncSummary(
+            uploadedCount: uploaded,
+            failedCount: failed,
+            lastError: res.lastError ?? lastError,
+            stoppedByNetworkError: true,
+          );
+        }
+      } on TelegramNetworkException catch (e) {
+        return SyncSummary(
+          uploadedCount: uploaded,
+          failedCount: failed + items.length,
+          lastError: e.message,
+          stoppedByNetworkError: true,
+        );
+      } on DioException catch (e) {
+        if (TelegramBotClient.isNetworkDioException(e)) {
+          return SyncSummary(
+            uploadedCount: uploaded,
+            failedCount: failed + items.length,
+            lastError: TelegramBotClient.formatDioNetworkError(e),
+            stoppedByNetworkError: true,
+          );
+        }
+        failed += items.length;
+        lastError ??= e.toString();
+      } catch (e) {
+        failed += items.length;
+        lastError ??= e.toString();
+      }
+    }
+
+    for (final largeVideo in largeVideos) {
+      final outcome = await uploadLargeVideo(largeVideo);
+      if (outcome.succeeded) {
+        uploaded++;
+      } else {
+        failed++;
+        lastError ??= outcome.error;
+        if (outcome.abortedByNetworkError) {
+          return SyncSummary(
+            uploadedCount: uploaded,
+            failedCount: failed,
+            lastError: outcome.error ?? lastError,
+            stoppedByNetworkError: true,
+          );
+        }
+      }
+    }
+
+    return SyncSummary(
+      uploadedCount: uploaded,
+      failedCount: failed,
+      lastError: lastError,
+    );
+  }
+
   static Future<List<AssetEntity>> _collectPendingAssets({
-    required AssetPathEntity album,
+    required AssetPathEntity? imageAlbum,
+    required AssetPathEntity? videoAlbum,
     required MediaFilter mediaType,
     required Set<String> uploadedIds,
     required UploadOrder uploadOrder,
   }) async {
-    final total = await album.assetCountAsync;
-    final pending = <AssetEntity>[];
+    final pendingById = <String, AssetEntity>{};
 
-    for (int page = 0; page * _pageSize < total; page++) {
-      final assets = await album.getAssetListPaged(page: page, size: _pageSize);
-      if (assets.isEmpty) break;
-
-      for (final asset in assets) {
-        if (uploadedIds.contains(asset.id)) continue;
-        if (_matchesFilter(asset.type, mediaType)) {
-          pending.add(asset);
+    Future<void> collectFrom(AssetPathEntity? album, RequestType type) async {
+      if (album == null) return;
+      final total = await album.assetCountAsync;
+      for (int page = 0; page * _pageSize < total; page++) {
+        final assets = await album.getAssetListPaged(
+          page: page,
+          size: _pageSize,
+          type: type,
+        );
+        if (assets.isEmpty) break;
+        for (final asset in assets) {
+          if (uploadedIds.contains(asset.id)) continue;
+          if (_matchesFilter(asset.type, mediaType)) {
+            pendingById.putIfAbsent(asset.id, () => asset);
+          }
         }
       }
     }
+
+    if (mediaType == MediaFilter.photos || mediaType == MediaFilter.both) {
+      await collectFrom(imageAlbum, RequestType.image);
+    }
+    if (mediaType == MediaFilter.videos || mediaType == MediaFilter.both) {
+      await collectFrom(videoAlbum, RequestType.video);
+    }
+
+    final pending = pendingById.values.toList();
     pending.sort((a, b) {
       final cmp = uploadOrder == UploadOrder.oldestFirst
           ? a.createDateTime.compareTo(b.createDateTime)
@@ -271,11 +402,20 @@ class SyncEngine {
     int? splitVideosOverBytes,
   }) async {
     final items = <UploadFileItem>[];
-    final largeVideos = <_LargeVideoTask>[];
+    final largeVideos = <LargeVideoTask>[];
     int missing = 0;
 
     for (final asset in chunk) {
-      final File? file = await asset.originFile ?? await asset.file;
+      File? file;
+      try {
+        file = await asset.originFile ?? await asset.file;
+      } catch (_) {
+        try {
+          file = await asset.file;
+        } catch (_) {
+          file = null;
+        }
+      }
       if (file == null || !file.existsSync()) {
         missing++;
         continue;
@@ -292,7 +432,7 @@ class SyncEngine {
           splitVideosOverBytes != null &&
           fileSizeBytes > splitVideosOverBytes) {
         largeVideos.add(
-          _LargeVideoTask(
+          LargeVideoTask(
             assetId: asset.id,
             filePath: file.path,
             baseName: safeName,
@@ -319,11 +459,11 @@ class SyncEngine {
     );
   }
 
-  static Future<_SplitUploadOutcome> _uploadSplitVideo({
+  static Future<SplitUploadOutcome> _uploadSplitVideo({
     required TelegramBotClient api,
     required TelebackDb db,
     required int channelId,
-    required _LargeVideoTask video,
+    required LargeVideoTask video,
     void Function(String status)? onProgress,
   }) async {
     List<String> partPaths = const [];
@@ -334,7 +474,7 @@ class SyncEngine {
         maxPartBytes: _splitTargetBytes,
       );
       if (partPaths.isEmpty) {
-        return const _SplitUploadOutcome(
+        return const SplitUploadOutcome(
           succeeded: false,
           error: 'Video splitter returned no parts.',
         );
@@ -371,9 +511,22 @@ class SyncEngine {
         onProgress?.call(
           'Uploading ${video.baseName} parts ${i + 1}–$end/$totalParts...',
         );
-        final res = await api.uploadBatch(channelId: channelId, items: batch);
+        final res = await api.uploadBatch(
+          channelId: channelId,
+          items: batch,
+          onStatus: onProgress,
+        );
         totalSucceeded += res.succeededFiles.length;
         firstError ??= res.lastError;
+        if (res.abortedByNetworkError) {
+          return SplitUploadOutcome(
+            succeeded: false,
+            abortedByNetworkError: true,
+            error: res.lastError ??
+                firstError ??
+                'Network connection error while uploading video parts.',
+          );
+        }
         if (end < partItems.length) {
           await Future<void>.delayed(const Duration(seconds: 3));
         }
@@ -381,14 +534,29 @@ class SyncEngine {
 
       if (totalSucceeded == partItems.length) {
         await db.markAssetsUploaded(channelId, [video.assetId]);
-        return const _SplitUploadOutcome(succeeded: true);
+        return const SplitUploadOutcome(succeeded: true);
       }
-      return _SplitUploadOutcome(
+      return SplitUploadOutcome(
         succeeded: false,
         error: firstError ?? 'Some split video parts failed to upload.',
       );
+    } on TelegramNetworkException catch (e) {
+      return SplitUploadOutcome(
+        succeeded: false,
+        abortedByNetworkError: true,
+        error: e.message,
+      );
+    } on DioException catch (e) {
+      if (TelegramBotClient.isNetworkDioException(e)) {
+        return SplitUploadOutcome(
+          succeeded: false,
+          abortedByNetworkError: true,
+          error: TelegramBotClient.formatDioNetworkError(e),
+        );
+      }
+      return SplitUploadOutcome(succeeded: false, error: e.toString());
     } catch (e) {
-      return _SplitUploadOutcome(succeeded: false, error: e.toString());
+      return SplitUploadOutcome(succeeded: false, error: e.toString());
     } finally {
       if (partPaths.isNotEmpty && partPaths.first != video.filePath) {
         try {
@@ -429,12 +597,12 @@ class _PreparedBatch {
   });
 
   final List<UploadFileItem> items;
-  final List<_LargeVideoTask> largeVideos;
+  final List<LargeVideoTask> largeVideos;
   final int missingCount;
 }
 
-class _LargeVideoTask {
-  const _LargeVideoTask({
+class LargeVideoTask {
+  const LargeVideoTask({
     required this.assetId,
     required this.filePath,
     required this.baseName,
@@ -445,9 +613,14 @@ class _LargeVideoTask {
   final String baseName;
 }
 
-class _SplitUploadOutcome {
-  const _SplitUploadOutcome({required this.succeeded, this.error});
+class SplitUploadOutcome {
+  const SplitUploadOutcome({
+    required this.succeeded,
+    this.abortedByNetworkError = false,
+    this.error,
+  });
 
   final bool succeeded;
+  final bool abortedByNetworkError;
   final String? error;
 }

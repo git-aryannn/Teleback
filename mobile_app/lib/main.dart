@@ -128,8 +128,15 @@ class _TelebackHomePageState extends State<TelebackHomePage>
   }
 
   Future<void> _requestGalleryPermission() async {
-    final perm = await PhotoManager.requestPermissionExtend();
-    if (!perm.hasAccess) {
+    final perm = await PhotoManager.requestPermissionExtend(
+      requestOption: const PermissionRequestOption(
+        androidPermission: AndroidPermission(
+          type: RequestType.common,
+          mediaLocation: false,
+        ),
+      ),
+    );
+    if (perm != PermissionState.authorized) {
       await [
         Permission.photos,
         Permission.videos,
@@ -137,7 +144,9 @@ class _TelebackHomePageState extends State<TelebackHomePage>
       ].request();
     }
     await _checkPermissionsStatus();
-    if (perm.hasAccess && !_permissions.galleryGranted && mounted) {
+    if (perm == PermissionState.authorized &&
+        !_permissions.galleryGranted &&
+        mounted) {
       setState(() {
         _permissions = AppPermissionState(
           galleryGranted: true,
@@ -165,7 +174,14 @@ class _TelebackHomePageState extends State<TelebackHomePage>
   }
 
   Future<void> _requestAllPermissions() async {
-    final perm = await PhotoManager.requestPermissionExtend();
+    final perm = await PhotoManager.requestPermissionExtend(
+      requestOption: const PermissionRequestOption(
+        androidPermission: AndroidPermission(
+          type: RequestType.common,
+          mediaLocation: false,
+        ),
+      ),
+    );
     await [
       Permission.notification,
       Permission.photos,
@@ -173,7 +189,9 @@ class _TelebackHomePageState extends State<TelebackHomePage>
       Permission.ignoreBatteryOptimizations,
     ].request();
     await _checkPermissionsStatus();
-    if (perm.hasAccess && !_permissions.galleryGranted && mounted) {
+    if (perm == PermissionState.authorized &&
+        !_permissions.galleryGranted &&
+        mounted) {
       setState(() {
         _permissions = AppPermissionState(
           galleryGranted: true,
@@ -370,6 +388,11 @@ class _TelebackHomePageState extends State<TelebackHomePage>
       await _loadLocalState();
       if (summary.skippedReason != null) {
         _showSnack(summary.skippedReason!);
+      } else if (summary.stoppedByNetworkError) {
+        final msg = summary.lastError ?? 'Network connection error.';
+        _showSnack(
+          'Sync stopped due to network issue (${summary.uploadedCount} uploaded): $msg',
+        );
       } else {
         final detail = (summary.failedCount > 0 && summary.lastError != null)
             ? ' (${summary.lastError})'
