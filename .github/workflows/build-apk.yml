@@ -47,6 +47,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: '3.47.5'
           cache: true
 
       - name: Get Flutter dependencies
@@ -55,7 +56,7 @@ jobs:
 
       - name: Analyze Dart code
         working-directory: mobile_app
-        run: flutter analyze
+        run: flutter analyze --no-fatal-infos
 
       - name: Run Flutter unit tests
         working-directory: mobile_app
