@@ -99,16 +99,22 @@ class TelegramApiException implements Exception {
 }
 
 class NetworkUploadException implements Exception {
-  const NetworkUploadException(this.message);
+  const NetworkUploadException(
+    this.message, {
+    this.succeededFiles = const [],
+  });
 
   final String message;
+  final List<String> succeededFiles;
 
   @override
   String toString() => message;
 }
 
 class BackupCancelledException implements Exception {
-  const BackupCancelledException();
+  const BackupCancelledException({this.succeededFiles = const []});
+
+  final List<String> succeededFiles;
 
   @override
   String toString() => 'Backup stopped by user';
@@ -125,11 +131,44 @@ class TelegramBotClient {
             connectTimeout: const Duration(seconds: 30),
             sendTimeout: const Duration(minutes: 5),
             receiveTimeout: const Duration(minutes: 5),
+            persistentConnection: false,
             validateStatus: (status) => status != null && status < 600,
           ),
         );
 
   final Dio _dio;
+
+  static List<List<UploadFileItem>> chunkItemsForUpload(
+    List<UploadFileItem> items, {
+    int maxItems = 10,
+    int maxTotalBytes = 25 * 1024 * 1024,
+  }) {
+    if (items.isEmpty) return const [];
+    final chunks = <List<UploadFileItem>>[];
+    var current = <UploadFileItem>[];
+    var currentBytes = 0;
+
+    for (final item in items) {
+      final itemBytes = item.fileSizeBytes > 0 ? item.fileSizeBytes : 0;
+      final wouldExceedCount = current.length >= maxItems;
+      final wouldExceedBytes =
+          current.isNotEmpty && (currentBytes + itemBytes) > maxTotalBytes;
+
+      if (wouldExceedCount || wouldExceedBytes) {
+        chunks.add(current);
+        current = <UploadFileItem>[];
+        currentBytes = 0;
+      }
+
+      current.add(item);
+      currentBytes += itemBytes;
+    }
+
+    if (current.isNotEmpty) {
+      chunks.add(current);
+    }
+    return chunks;
+  }
 
   static String tgConnectDeepLink(String botUsername, String authToken) =>
       'tg://resolve?domain=$botUsername&start=$authToken';
@@ -289,37 +328,48 @@ class TelegramBotClient {
     final failed = <String>[];
     String? lastError;
 
-    if (mediaItems.isNotEmpty) {
-      final res = await _uploadMediaGroupOrSingle(
-        channelId: channelId,
-        items: mediaItems,
-        asDocuments: false,
-        cancelToken: cancelToken,
-      );
-      succeeded.addAll(res.succeededFiles);
-      failed.addAll(res.failedFiles);
-      lastError ??= res.lastError;
-    }
-
-    if (docItems.isNotEmpty) {
+    try {
       if (mediaItems.isNotEmpty) {
-        if (cancelToken?.isCancelled ?? false) {
-          throw const BackupCancelledException();
-        }
-        await Future<void>.delayed(const Duration(seconds: 2));
-        if (cancelToken?.isCancelled ?? false) {
-          throw const BackupCancelledException();
-        }
+        final res = await _uploadMediaGroupOrSingle(
+          channelId: channelId,
+          items: mediaItems,
+          asDocuments: false,
+          cancelToken: cancelToken,
+        );
+        succeeded.addAll(res.succeededFiles);
+        failed.addAll(res.failedFiles);
+        lastError ??= res.lastError;
       }
-      final res = await _uploadMediaGroupOrSingle(
-        channelId: channelId,
-        items: docItems,
-        asDocuments: true,
-        cancelToken: cancelToken,
+
+      if (docItems.isNotEmpty) {
+        if (mediaItems.isNotEmpty) {
+          if (cancelToken?.isCancelled ?? false) {
+            throw const BackupCancelledException();
+          }
+          await Future<void>.delayed(const Duration(seconds: 2));
+          if (cancelToken?.isCancelled ?? false) {
+            throw const BackupCancelledException();
+          }
+        }
+        final res = await _uploadMediaGroupOrSingle(
+          channelId: channelId,
+          items: docItems,
+          asDocuments: true,
+          cancelToken: cancelToken,
+        );
+        succeeded.addAll(res.succeededFiles);
+        failed.addAll(res.failedFiles);
+        lastError ??= res.lastError;
+      }
+    } on BackupCancelledException catch (e) {
+      throw BackupCancelledException(
+        succeededFiles: [...succeeded, ...e.succeededFiles],
       );
-      succeeded.addAll(res.succeededFiles);
-      failed.addAll(res.failedFiles);
-      lastError ??= res.lastError;
+    } on NetworkUploadException catch (e) {
+      throw NetworkUploadException(
+        e.message,
+        succeededFiles: [...succeeded, ...e.succeededFiles],
+      );
     }
 
     return UploadBatchResponse(
@@ -439,12 +489,12 @@ class TelegramBotClient {
     String? lastError;
     for (int i = 0; i < items.length; i++) {
       if (cancelToken?.isCancelled ?? false) {
-        throw const BackupCancelledException();
+        throw BackupCancelledException(succeededFiles: List.of(succeeded));
       }
       if (i > 0) {
         await Future<void>.delayed(const Duration(seconds: 2));
         if (cancelToken?.isCancelled ?? false) {
-          throw const BackupCancelledException();
+          throw BackupCancelledException(succeededFiles: List.of(succeeded));
         }
       }
       final item = items[i];
@@ -456,10 +506,15 @@ class TelegramBotClient {
           cancelToken: cancelToken,
         );
         succeeded.add(item.filename);
-      } on BackupCancelledException {
-        rethrow;
-      } on NetworkUploadException {
-        rethrow;
+      } on BackupCancelledException catch (e) {
+        throw BackupCancelledException(
+          succeededFiles: [...succeeded, ...e.succeededFiles],
+        );
+      } on NetworkUploadException catch (e) {
+        throw NetworkUploadException(
+          e.message,
+          succeededFiles: [...succeeded, ...e.succeededFiles],
+        );
       } catch (e) {
         failed.add(item.filename);
         lastError ??= e.toString();
@@ -570,6 +625,10 @@ class TelegramBotClient {
           endpoint,
           data: formData,
           cancelToken: cancelToken,
+          options: Options(
+            persistentConnection: false,
+            headers: const {'Connection': 'close'},
+          ),
         );
         final statusCode = res.statusCode ?? 0;
 

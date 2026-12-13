@@ -113,4 +113,54 @@ void main() {
     expect(mp4.isVideo, true);
     expect(mp4.canUseSendPhoto, false);
   });
+
+  test('chunkItemsForUpload respects maxItems and maxTotalBytes', () {
+    const items = [
+      UploadFileItem(
+        assetId: '1',
+        filePath: '/tmp/1.mp4',
+        filename: '1.mp4',
+        mimeType: 'video/mp4',
+        fileSizeBytes: 15 * 1024 * 1024,
+      ),
+      UploadFileItem(
+        assetId: '2',
+        filePath: '/tmp/2.mp4',
+        filename: '2.mp4',
+        mimeType: 'video/mp4',
+        fileSizeBytes: 15 * 1024 * 1024,
+      ),
+      UploadFileItem(
+        assetId: '3',
+        filePath: '/tmp/3.jpg',
+        filename: '3.jpg',
+        mimeType: 'image/jpeg',
+        fileSizeBytes: 2 * 1024 * 1024,
+      ),
+    ];
+
+    final chunks = TelegramBotClient.chunkItemsForUpload(
+      items,
+      maxItems: 10,
+      maxTotalBytes: 25 * 1024 * 1024,
+    );
+    expect(chunks.length, 2);
+    expect(chunks[0].map((e) => e.assetId).toList(), ['1']);
+    expect(chunks[1].map((e) => e.assetId).toList(), ['2', '3']);
+  });
+
+  test('upload interruption exceptions preserve partial succeededFiles', () {
+    const netDefault = NetworkUploadException('reset');
+    const netPartial = NetworkUploadException(
+      'reset',
+      succeededFiles: ['a.jpg', 'b.mp4'],
+    );
+    const cancelPartial = BackupCancelledException(
+      succeededFiles: ['c.jpg'],
+    );
+
+    expect(netDefault.succeededFiles, isEmpty);
+    expect(netPartial.succeededFiles, ['a.jpg', 'b.mp4']);
+    expect(cancelPartial.succeededFiles, ['c.jpg']);
+  });
 }

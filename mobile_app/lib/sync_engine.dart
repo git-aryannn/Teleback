@@ -51,7 +51,8 @@ class SyncEngine {
   static const int maxBatchSize = 10;
   static const int _pageSize = 100;
   static const int _cloudVideoLimitBytes = 48 * 1024 * 1024;
-  static const int _splitTargetBytes = 45 * 1024 * 1024;
+  static const int _splitTargetBytes = 25 * 1024 * 1024;
+  static const int _maxCloudBatchBytes = 25 * 1024 * 1024;
 
   static bool _isRunning = false;
   static bool _stopRequested = false;
@@ -250,30 +251,61 @@ class SyncEngine {
 
           try {
             if (prepared.items.isNotEmpty) {
-              try {
-                final res = await api.uploadBatch(
-                  channelId: rule.channelId,
-                  items: prepared.items,
-                  cancelToken: cancelToken,
-                );
-                final succeededIds = _mapFilenamesToAssetIds(
-                  prepared.items,
-                  res.succeededFiles,
-                );
-                await db.markAssetsUploaded(rule.channelId, succeededIds);
-                uploadedTotal += succeededIds.length;
-                failedTotal += res.failedFiles.length;
-                lastError ??= res.lastError;
-                if (succeededIds.isNotEmpty) {
-                  onBatchUploaded?.call();
+              final subBatches = isCloudBotApi
+                  ? TelegramBotClient.chunkItemsForUpload(
+                      prepared.items,
+                      maxItems: maxBatchSize,
+                      maxTotalBytes: _maxCloudBatchBytes,
+                    )
+                  : [prepared.items];
+
+              for (int bIdx = 0; bIdx < subBatches.length; bIdx++) {
+                if (_stopRequested) {
+                  cancelledByUser = true;
+                  break;
                 }
-              } on BackupCancelledException {
-                rethrow;
-              } on NetworkUploadException {
-                rethrow;
-              } catch (e) {
-                failedTotal += prepared.items.length;
-                lastError ??= e.toString();
+                final subBatch = subBatches[bIdx];
+                try {
+                  final res = await api.uploadBatch(
+                    channelId: rule.channelId,
+                    items: subBatch,
+                    cancelToken: cancelToken,
+                  );
+                  uploadedTotal += await _recordUploadedFiles(
+                    db: db,
+                    channelId: rule.channelId,
+                    items: subBatch,
+                    succeededFiles: res.succeededFiles,
+                    onBatchUploaded: onBatchUploaded,
+                  );
+                  failedTotal += res.failedFiles.length;
+                  lastError ??= res.lastError;
+                } on BackupCancelledException catch (e) {
+                  uploadedTotal += await _recordUploadedFiles(
+                    db: db,
+                    channelId: rule.channelId,
+                    items: subBatch,
+                    succeededFiles: e.succeededFiles,
+                    onBatchUploaded: onBatchUploaded,
+                  );
+                  rethrow;
+                } on NetworkUploadException catch (e) {
+                  uploadedTotal += await _recordUploadedFiles(
+                    db: db,
+                    channelId: rule.channelId,
+                    items: subBatch,
+                    succeededFiles: e.succeededFiles,
+                    onBatchUploaded: onBatchUploaded,
+                  );
+                  rethrow;
+                } catch (e) {
+                  failedTotal += subBatch.length;
+                  lastError ??= e.toString();
+                }
+
+                if (bIdx < subBatches.length - 1) {
+                  await Future<void>.delayed(const Duration(seconds: 3));
+                }
               }
             }
 
@@ -483,25 +515,21 @@ class SyncEngine {
 
       int totalSucceeded = 0;
       String? firstError;
-      for (int i = 0; i < partItems.length; i += maxBatchSize) {
+      for (int i = 0; i < partItems.length; i++) {
         if (cancelToken.isCancelled) {
           throw const BackupCancelledException();
         }
-        final end = (i + maxBatchSize < partItems.length)
-            ? i + maxBatchSize
-            : partItems.length;
-        final batch = partItems.sublist(i, end);
         onProgress?.call(
-          'Uploading ${video.baseName} parts ${i + 1}–$end/$totalParts...',
+          'Uploading ${video.baseName} (Part ${i + 1}/$totalParts)...',
         );
         final res = await api.uploadBatch(
           channelId: channelId,
-          items: batch,
+          items: [partItems[i]],
           cancelToken: cancelToken,
         );
         totalSucceeded += res.succeededFiles.length;
         firstError ??= res.lastError;
-        if (end < partItems.length) {
+        if (i + 1 < partItems.length) {
           await Future<void>.delayed(const Duration(seconds: 3));
         }
       }
@@ -530,6 +558,22 @@ class SyncEngine {
         } catch (_) {}
       }
     }
+  }
+
+  static Future<int> _recordUploadedFiles({
+    required TelebackDb db,
+    required int channelId,
+    required List<UploadFileItem> items,
+    required List<String> succeededFiles,
+    VoidCallback? onBatchUploaded,
+  }) async {
+    if (succeededFiles.isEmpty) return 0;
+    final succeededIds = _mapFilenamesToAssetIds(items, succeededFiles);
+    await db.markAssetsUploaded(channelId, succeededIds);
+    if (succeededIds.isNotEmpty) {
+      onBatchUploaded?.call();
+    }
+    return succeededIds.length;
   }
 
   static List<String> _mapFilenamesToAssetIds(
